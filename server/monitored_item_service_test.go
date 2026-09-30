@@ -10,9 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Part 4 §5.13.4.2 and §5.13.6.2: an id that names no monitored item gets the
-// per-item status Bad_MonitoredItemIdInvalid, and the remaining ids are still
-// processed.
+// Part 4 §5.13.4.2 and §5.13.6.2: an id that names no monitored item of the
+// request's subscription gets the per-item status Bad_MonitoredItemIdInvalid,
+// and the remaining ids are still processed. A subscription that is not the
+// session's fails the request with Bad_SubscriptionIdInvalid.
 
 // monitoredItemFixture returns a server with a session that owns a
 // subscription with a single monitored item, together with the subscription
@@ -65,12 +66,13 @@ func monitoredItemFixture(t *testing.T) (*Server, *session, uint32, uint32) {
 // An unknown monitored item id gets Bad_MonitoredItemIdInvalid and the
 // remaining ids are still processed.
 func TestSetMonitoringModeUnknownMonitoredItemID(t *testing.T) {
-	srv, sess, _, itemID := monitoredItemFixture(t)
+	srv, sess, subID, itemID := monitoredItemFixture(t)
 
 	const unknownID = 42 // names no monitored item on this server
 
 	respI, err := srv.MonitoredItemService.SetMonitoringMode(nil, &ua.SetMonitoringModeRequest{
 		RequestHeader:    &ua.RequestHeader{AuthenticationToken: sess.AuthTokenID},
+		SubscriptionID:   subID,
 		MonitoredItemIDs: []uint32{unknownID, itemID},
 		MonitoringMode:   ua.MonitoringModeDisabled,
 	}, 0)
@@ -92,12 +94,13 @@ func TestSetMonitoringModeUnknownMonitoredItemID(t *testing.T) {
 // An unknown monitored item id gets Bad_MonitoredItemIdInvalid and the
 // remaining ids are still processed.
 func TestDeleteMonitoredItemsUnknownMonitoredItemID(t *testing.T) {
-	srv, sess, _, itemID := monitoredItemFixture(t)
+	srv, sess, subID, itemID := monitoredItemFixture(t)
 
 	const unknownID = 42 // names no monitored item on this server
 
 	respI, err := srv.MonitoredItemService.DeleteMonitoredItems(nil, &ua.DeleteMonitoredItemsRequest{
 		RequestHeader:    &ua.RequestHeader{AuthenticationToken: sess.AuthTokenID},
+		SubscriptionID:   subID,
 		MonitoredItemIDs: []uint32{unknownID, itemID},
 	}, 0)
 	require.NoError(t, err)
@@ -110,18 +113,15 @@ func TestDeleteMonitoredItemsUnknownMonitoredItemID(t *testing.T) {
 	// ...and the loop goes on with the next id
 	require.Equal(t, ua.StatusOK, resp.Results[1])
 
-	// the real item is deleted in the background, once the handler's lock is
-	// released
-	require.Eventually(t, func() bool {
-		_, ok := lookupItemOK(srv, itemID)
-		return !ok
-	}, time.Second, 5*time.Millisecond, "monitored item %d must be deleted", itemID)
+	// the real item is deleted before the handler responds
+	_, ok = lookupItemOK(srv, itemID)
+	require.False(t, ok, "monitored item %d must be deleted", itemID)
 }
 
-// A session that does not own the item gets Bad_SessionIDInvalid and the item
-// is left untouched.
+// A session that does not own the item's subscription gets
+// Bad_SubscriptionIdInvalid for the request and the item is left untouched.
 func TestSetMonitoringModeForeignSessionItem(t *testing.T) {
-	srv, _, _, itemID := monitoredItemFixture(t)
+	srv, _, subID, itemID := monitoredItemFixture(t)
 
 	// a second, valid session that owns nothing
 	other := srv.sb.NewSession()
@@ -134,15 +134,14 @@ func TestSetMonitoringModeForeignSessionItem(t *testing.T) {
 
 	respI, err := srv.MonitoredItemService.SetMonitoringMode(nil, &ua.SetMonitoringModeRequest{
 		RequestHeader:    &ua.RequestHeader{AuthenticationToken: other.AuthTokenID},
+		SubscriptionID:   subID,
 		MonitoredItemIDs: []uint32{itemID},
 		MonitoringMode:   ua.MonitoringModeDisabled,
 	}, 0)
 	require.NoError(t, err)
-	resp, ok := respI.(*ua.SetMonitoringModeResponse)
-	require.True(t, ok, "expected *ua.SetMonitoringModeResponse, got %T", respI)
-
-	require.Len(t, resp.Results, 1)
-	require.Equal(t, ua.StatusBadSessionIDInvalid, resp.Results[0])
+	fault, ok := respI.(*ua.ServiceFault)
+	require.True(t, ok, "expected *ua.ServiceFault, got %T", respI)
+	require.Equal(t, ua.StatusBadSubscriptionIDInvalid, fault.ResponseHeader.ServiceResult)
 
 	// the mode of an item the session does not own must not be changed
 	// (CreateMonitoredItems never initializes Mode, so compare against the
@@ -152,24 +151,23 @@ func TestSetMonitoringModeForeignSessionItem(t *testing.T) {
 	require.Equal(t, modeBefore, item.Mode, "the mode of an item the session does not own must not be changed")
 }
 
-// A session that does not own the item gets Bad_SessionIDInvalid and the item
-// is left untouched.
+// A session that does not own the item's subscription gets
+// Bad_SubscriptionIdInvalid for the request and the item is left untouched.
 func TestDeleteMonitoredItemsForeignSessionItem(t *testing.T) {
-	srv, _, _, itemID := monitoredItemFixture(t)
+	srv, _, subID, itemID := monitoredItemFixture(t)
 
 	// a second, valid session that owns nothing
 	other := srv.sb.NewSession()
 
 	respI, err := srv.MonitoredItemService.DeleteMonitoredItems(nil, &ua.DeleteMonitoredItemsRequest{
 		RequestHeader:    &ua.RequestHeader{AuthenticationToken: other.AuthTokenID},
+		SubscriptionID:   subID,
 		MonitoredItemIDs: []uint32{itemID},
 	}, 0)
 	require.NoError(t, err)
-	resp, ok := respI.(*ua.DeleteMonitoredItemsResponse)
-	require.True(t, ok, "expected *ua.DeleteMonitoredItemsResponse, got %T", respI)
-
-	require.Len(t, resp.Results, 1)
-	require.Equal(t, ua.StatusBadSessionIDInvalid, resp.Results[0])
+	fault, ok := respI.(*ua.ServiceFault)
+	require.True(t, ok, "expected *ua.ServiceFault, got %T", respI)
+	require.Equal(t, ua.StatusBadSubscriptionIDInvalid, fault.ResponseHeader.ServiceResult)
 
 	// an item the session does not own must not be deleted
 	require.Never(t, func() bool {
@@ -180,8 +178,7 @@ func TestDeleteMonitoredItemsForeignSessionItem(t *testing.T) {
 	require.True(t, ok, "monitored item %d must still exist", itemID)
 }
 
-// lookupItemOK reads a monitored item under the service lock, since
-// DeleteMonitoredItems removes items from a goroutine of its own.
+// lookupItemOK reads a monitored item under the service lock.
 func lookupItemOK(srv *Server, id uint32) (*MonitoredItem, bool) {
 	srv.MonitoredItemService.Mu.Lock()
 	defer srv.MonitoredItemService.Mu.Unlock()
