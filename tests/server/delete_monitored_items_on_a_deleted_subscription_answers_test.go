@@ -1,18 +1,20 @@
 //go:build conformance
 
-// DeleteMonitoredItems that names an item of a subscription the same
-// client has just deleted answers Bad_MonitoredItemIdInvalid for that
-// id, the server keeps answering both the client that walked the
+// DeleteMonitoredItems on a subscription the same client has just
+// deleted is refused with Bad_SubscriptionIdInvalid, the server keeps
+// answering both the client that walked the
 // deletion through and a second client that never held the subscription,
 // and CreateSubscription asked for a publishing interval of 0 answers
 // with the fastest interval the server supports - 1 ms - and delivers
 // notifications on it.
 //
-// The clauses: OPC 10000-4 §5.13.6.2 - a monitored item id that names no
-// monitored item answers Bad_MonitoredItemIdInvalid for that id while
-// the rest of the request is answered - and the item ids of a deleted
-// subscription name nothing, because deleting a subscription deletes its
-// monitored items (OPC 10000-4 §5.14.8.2). OPC 10000-4 §5.14.2.2 - a
+// The clauses: OPC 10000-4 §5.13.6.2 - the monitored item ids of the
+// request are those of the subscription its subscriptionId names - and
+// §5.13.6 Table 76 - a subscriptionId that names no subscription of
+// the session fails the request with Bad_SubscriptionIdInvalid; a
+// deleted subscription is none, and its item ids name nothing, because
+// deleting a subscription deletes its monitored items (OPC 10000-4
+// §5.14.8.2). OPC 10000-4 §5.14.2.2 - a
 // requested publishing interval of 0 is revised to the fastest interval
 // the server supports, and the revised value is the interval the
 // subscription runs at. Both readings are taken from the Part 4 tables
@@ -55,13 +57,14 @@
 //
 // The row asserts that the revised interval is 1 ms; that the raw
 // subscription delivers a data change for every node it monitors and
-// then the value the row writes; that both ids of the DeleteMonitoredItems
-// answer - the deleted subscription's item and an id no subscription
-// ever owned - are Bad_MonitoredItemIdInvalid; and that a Read from the
+// then the value the row writes; that DeleteMonitoredItems naming the
+// deleted subscription with two ids - the deleted subscription's item
+// and an id no subscription ever owned - is refused with
+// Bad_SubscriptionIdInvalid; and that a Read from the
 // first client and one from the second each return the written value.
-// The deletion is scored by polling: the server purges a deleted
-// subscription's items on a goroutine after the DeleteSubscriptions
-// response, so the first DeleteMonitoredItems may still find the item,
+// The deletion is scored by polling: the server removes a deleted
+// subscription on a goroutine after the DeleteSubscriptions
+// response, so the first DeleteMonitoredItems may still find it,
 // which is early rather than wrong, and the poll's deadline is respond -
 // a map delete and a channel close, not a timing assumption. The row
 // deliberately scores no bytes: every value it reads crossed the wire
@@ -80,6 +83,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -162,15 +166,12 @@ func TestDeleteMonitoredItemsOnADeletedSubscriptionAnswers(t *testing.T) {
 		t.Fatalf("could not set the test up: %s", why)
 	}
 
-	// The verdict the row exists for: the deleted subscription's item and
-	// an id no subscription ever owned are both reported invalid, and the
-	// server is still standing for the reads after it.
+	// The verdict the row exists for: a request for the deleted
+	// subscription's item and an id no subscription ever owned is refused,
+	// and the server is still standing for the reads after it.
 	ids := []uint32{itemIDs[0], neverAssigned}
-	results, why := deleteMonitoredItemsUntilInvalid(ctx, h.client, sub, ids)
-	if why != "" {
+	if why := deleteMonitoredItemsUntilRefused(ctx, h.client, sub, ids); why != "" {
 		t.Errorf("DeleteMonitoredItems on the deleted subscription's ids: %s", why)
-	} else {
-		t.Logf("DeleteMonitoredItems answered %v for ids %v", results, ids)
 	}
 
 	if v, err := h.client.Node(ua.NewStringNodeID(h.ns.ID(), tag)).Value(ctx); err != nil {
@@ -353,37 +354,39 @@ func deleteSubscription(ctx context.Context, c *opcua.Client, sub rawSub) string
 	return ""
 }
 
-// deleteMonitoredItemsUntilInvalid sends DeleteMonitoredItems for ids on
-// sub until every id answers Bad_MonitoredItemIdInvalid, and returns the
-// final results and "" - or the reason not every id did within respond.
-// The server purges a deleted subscription's items on a goroutine after
-// the DeleteSubscriptions response, so an id may still be found on the
-// first calls; that is early rather than wrong, and the call is retried.
-// A map delete and a channel close - respond is not a timing assumption
-// for it.
-func deleteMonitoredItemsUntilInvalid(ctx context.Context, c *opcua.Client, sub rawSub, ids []uint32) ([]ua.StatusCode, string) {
+// deleteMonitoredItemsUntilRefused sends DeleteMonitoredItems for ids on
+// sub until the request is refused with Bad_SubscriptionIdInvalid, and
+// returns "" - or the reason it was not within respond. The server
+// removes a deleted subscription on a goroutine after the
+// DeleteSubscriptions response, so the subscription may still be found
+// on the first calls; that is early rather than wrong, and the call is
+// retried. A map delete and a channel close - respond is not a timing
+// assumption for it.
+func deleteMonitoredItemsUntilRefused(ctx context.Context, c *opcua.Client, sub rawSub, ids []uint32) string {
 	deadline := time.After(respond)
 	for {
-		res, why := sendService[*ua.DeleteMonitoredItemsResponse](ctx, c, &ua.DeleteMonitoredItemsRequest{
+		var results []ua.StatusCode
+		err := c.Send(ctx, &ua.DeleteMonitoredItemsRequest{
 			SubscriptionID:   sub.id,
 			MonitoredItemIDs: ids,
-		})
-		if why != "" {
-			return nil, why
-		}
-		invalid := true
-		for _, r := range res.Results {
-			if r != ua.StatusBadMonitoredItemIDInvalid {
-				invalid = false
+		}, func(v ua.Response) error {
+			r, ok := v.(*ua.DeleteMonitoredItemsResponse)
+			if !ok {
+				return fmt.Errorf("the answer was a %T, not a %T", v, r)
 			}
-		}
-		if invalid {
-			return res.Results, ""
+			results = r.Results
+			return nil
+		})
+		switch {
+		case errors.Is(err, ua.StatusBadSubscriptionIDInvalid):
+			return ""
+		case err != nil:
+			return fmt.Sprintf("%T: %v", &ua.DeleteMonitoredItemsRequest{}, err)
 		}
 		select {
 		case <-deadline:
-			return nil, fmt.Sprintf("ids %v were not all reported invalid within %v; "+
-				"the last answer was %v", ids, respond, res.Results)
+			return fmt.Sprintf("the request for ids %v was not refused with %v within %v; "+
+				"the last answer was %v", ids, ua.StatusBadSubscriptionIDInvalid, respond, results)
 		case <-time.After(time.Millisecond):
 		}
 	}
