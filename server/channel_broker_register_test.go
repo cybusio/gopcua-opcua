@@ -44,7 +44,7 @@ func TestRegisterConnAfterCloseIsRefused(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		_ = cb.RegisterConn(ctx, conn, nil, nil)
+		_ = cb.RegisterConn(ctx, conn, nil, nil, nil)
 	}()
 	select {
 	case <-returned:
