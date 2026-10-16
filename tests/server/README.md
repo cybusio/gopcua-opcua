@@ -58,16 +58,15 @@ This package has three pieces of machinery of its own:
 - **A race is scored in a child process.** The Go race detector fails
   the test binary itself when it reports — measured: a run of the race
   row failed with `WARNING: DATA RACE` from the runtime, with none of
-  the row's own arms firing — so no `knownBug` arm inside the row can
+  the row's own arms firing — so no arm inside the row can
   intercept a race. The race row
   therefore runs its window in a child of the test binary and reads the
   child's output and exit. A child whose output holds `WARNING: DATA
   RACE` exits **nonzero** - the testing framework fails the very test
   that raced - so the exit code is material only when the output holds
   no report. Keying on the exit code alone makes the row decline every
-  run. The known-bug arm keys on the detector's report naming the row's
-  Attribute frame, a presence a fixed library does not show, and the
-  deletion arm keys on a clean child that completed at least ten reads
+  run. A report in the child's output fails the row, and the
+  pass keys on a clean child that completed at least ten reads
   inside a two-second window - the floor is what stops an empty run
   passing, so it needs a number and not just a name. A
   plain `go test` without `-race` cannot score the row at all, and the
@@ -160,7 +159,7 @@ One constant stands per row below that says so, declared inside its test functio
 | `create_subscription_answers_after_cancel_with_queued_notifications_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/929 stopped a cancelled subscription's queued notifications from wedging the server's message loop. |
 | `publish_answered_on_the_new_channel_after_reactivation_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/934 sent each Publish response on the channel the Publish request came in on. |
 | `publish_without_subscriptions_answers_bad_no_subscription_test.go` | no constant; it carried one until https://github.com/gopcua/opcua/pull/934 answered a Publish on a session without subscriptions with Bad_NoSubscription. |
-| `read_while_writing_is_race_free_test.go` | `knownBug` stands: `MapNamespace.Attribute` reads `ns.Data` without the namespace lock (`server/namespace_map.go:195 and :256`) while `SetValue` writes it under the lock. Measured 2026-11-05: `WARNING: DATA RACE` under `go test -count=1 -race -run TestReadWhileWritingIsRaceFree ./tests/server/`. |
+| `read_while_writing_is_race_free_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-18 under `-race`: the window child completed its reads with no detector report). The constant that stood here until then recorded that `MapNamespace.Attribute` read `ns.Data` without a lock while `SetValue` wrote it under the namespace lock (measured 2026-11-05: `WARNING: DATA RACE` under `go test -count=1 -race -run TestReadWhileWritingIsRaceFree ./tests/server/`). It was closed by a lock of its own for the map, `dataMu`: `Attribute` reads `ns.Data` under it, and `SetValue` and `SetAttribute` take it around their write only and release it before they notify. |
 | `setvalue_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-06, 1.41s under `-race`). It exists to catch the regression the fix for the row above invites: with an RLock added to `Attribute` — the obvious fix — `SetValue` wedges (measured, 6.35s, "did not return within 5s"). |
 | `setattribute_on_a_subscribed_tag_returns_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-06, 1.45s under `-race`). Same guard, at the call site a client Write lands on. |
 | `client_keeps_working_across_token_renewals_test.go` | no constant; gopcua passes it as it stands (measured 2026-11-16, 17.1s, all three policy arms; re-measured 2026-12-01 against the server that mints a new token per renewal, 17.4s, all arms). It exists to catch a secure channel change that passes every other row and every unit test: an expiry keyed by the secure channel id instead of the token id empties the very bucket the chunk dispatch reads, and against the server this row was measured against — one that answered each renewal with the same TokenId, since fixed — the wipe took the renewed token too, so every response after an expiry was dropped until the next renewal. Measured with that mutant applied: every arm's Read at the first expiry fails, `EOF` on this tree, `StatusBadTimeout` on one that drops silently instead of closing. |
@@ -171,8 +170,8 @@ One constant stands per row below that says so, declared inside its test functio
 | `browse_returns_references_with_null_fields_test.go` | no constant; gopcua passes it as it stands (measured 2026-12-12, 0.10s, without `-race`; this machine has no C toolchain for it). It exists to catch the Browse of `server/namespace_node.go` dropping every stored reference with a nil BrowseName, DisplayName or TypeDefinition - the check blamed an encoder that has encoded nils as their null values since opcua #956, so its removal is what the row keeps measured - and, since 2026-12-12, to catch the target lookup behind the remaining guard panicking on a reference whose `ExpandedNodeID` holds a nil inner `NodeID`: before that guard covered the empty `ExpandedNodeID`, the row's browse died in `Server.Node`'s nil dereference. Its null checks score delivery and not bytes; the literal bytes they rest on are held by `../encoding/reference_description_with_nil_fields_encodes_test.go`. |
 | `malformed_chunk_closes_the_connection_test.go` | no constant; gopcua passes it as it stands (measured 2026-12-01, green 3/3 in 0.45s under `-count=3`, without `-race`; this machine has no C toolchain for it). It exists to catch the half-open connection its header describes, the one commit 9ef1f9a ("server: close a secure channel when its connection ends or fails") closed: measured with that commit reverted the row is red 3/3, every arm ending in "the server left the connection open after a chunk it could not decode: the client's read ended with read tcp 127.0.0.1:...->127.0.0.1:...: i/o timeout, not the server's close, within 5s". Its verdict rests on bytes from outside gopcua - the raw client's chunk is written by hand in the row - and the clauses it quotes (OPC 10000-6 v1.05 §7.1.5, §6.7.7) were fetched from reference.opcfoundation.org, so unlike the older rows' citations they are checkable. |
 
-The constant in `read_while_writing_is_race_free_test.go` is expected to
-be closed by a change to `Attribute`'s locking. The two write-half rows
+The constant in `read_while_writing_is_race_free_test.go` was closed by
+a change to `Attribute`'s locking. The two write-half rows
 are the guard that such a change does not trade the race for a deadlock:
 measured, an RLock in `Attribute` turns both write call sites into
 self-deadlocks, because the notification path re-enters `Attribute` on
