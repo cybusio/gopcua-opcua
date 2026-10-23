@@ -36,7 +36,7 @@
 // rather than hoped for: SO_LINGER 0 on close is a reset the kernel
 // sends on the row's own socket.
 //
-// The known-bug arm keys on an absence - the later client gets no
+// The failing arm keys on an absence - the later client gets no
 // answer - because a returned accept loop leaves nothing to key on; a
 // fresh client's GetEndpoints answered before the stimulus is what shows
 // the server was answering, and the row declines if it was not.
@@ -58,10 +58,6 @@ import (
 )
 
 func TestHelloAnsweredAfterAClientResetsBeforeItsOwn(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it.
-	const knownBug = "the accept loop takes the read error of a client that reset before its Hello for a closed listener and returns, so no later client's Hello is answered (https://github.com/gopcua/opcua/pull/928)"
-
 	h, teardown, why := startServerAndClient()
 	defer teardown()
 	if why != "" {
@@ -93,17 +89,9 @@ func TestHelloAnsweredAfterAClientResetsBeforeItsOwn(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	answered := getEndpointsAnswered(h.endpoint, respond)
 
-	switch {
-	case !answered && knownBug != "":
-		t.Logf("known bug: %s", knownBug)
-	case answered && knownBug != "":
-		t.Errorf("this now passes (a later client's Hello was answered after a " +
-			"client reset before its own) - delete the knownBug constant, every arm " +
-			"that reads it, and anything only those arms used, in the commit that " +
-			"fixed it")
-	case answered:
+	if answered {
 		t.Log("a later client's Hello was answered after a client reset before its own")
-	default:
+	} else {
 		t.Errorf("a client that connected and reset before its Hello was sent stopped " +
 			"the server answering a later client's Hello")
 	}
