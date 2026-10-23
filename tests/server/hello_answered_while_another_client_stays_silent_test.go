@@ -36,7 +36,7 @@
 // the silent connection on a timeout of its own also passes; the
 // clause's timeout is minutes long and is not this row's to score.
 //
-// The known-bug arm keys on an absence - the later client gets no
+// The failing arm keys on an absence - the later client gets no
 // answer - because a blocked handshake leaves nothing to key on; a fresh
 // client's GetEndpoints answered before the stimulus is what shows the
 // server was answering, and the row declines if it was not.
@@ -58,10 +58,6 @@ import (
 )
 
 func TestHelloAnsweredWhileAnotherClientStaysSilent(t *testing.T) {
-	// knownBug records that gopcua does not do this yet; the text is logged
-	// in place of a failure. ../README.md says when to delete it.
-	const knownBug = "the server runs the UACP handshake inside its accept loop with no deadline, so a client that never sends its Hello stops every later client from connecting (https://github.com/gopcua/opcua/pull/928)"
-
 	h, teardown, why := startServerAndClient()
 	defer teardown()
 	if why != "" {
@@ -95,17 +91,9 @@ func TestHelloAnsweredWhileAnotherClientStaysSilent(t *testing.T) {
 
 	answered := getEndpointsAnswered(h.endpoint, respond)
 
-	switch {
-	case !answered && knownBug != "":
-		t.Logf("known bug: %s", knownBug)
-	case answered && knownBug != "":
-		t.Errorf("this now passes (a later client's Hello was answered while " +
-			"another stayed silent) - delete the knownBug constant, every arm " +
-			"that reads it, and anything only those arms used, in the commit that " +
-			"fixed it")
-	case answered:
+	if answered {
 		t.Log("a later client's Hello was answered while another client stayed silent")
-	default:
+	} else {
 		t.Errorf("a client that connected and never sent its Hello stopped the " +
 			"server answering a later client's Hello")
 	}
