@@ -157,7 +157,7 @@ func (s *SessionService) CloseSession(sc *uasc.SecureChannel, r ua.Request, reqI
 	s.srv.SubscriptionService.answerOutstandingPublishes(sess)
 
 	if req.DeleteSubscriptions {
-		s.srv.SubscriptionService.deleteSessionSubscriptions(sess)
+		s.srv.SubscriptionService.DeleteSessionSubscriptions(req.RequestHeader.AuthenticationToken)
 	}
 
 	response := &ua.CloseSessionResponse{

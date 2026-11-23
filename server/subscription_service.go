@@ -105,7 +105,14 @@ func (s *SubscriptionService) DeleteSubscription(id uint32) {
 func (s *SubscriptionService) deleteSubscription(id uint32, sub *Subscription) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
+	s.deleteSubscriptionLocked(id, sub)
+}
 
+// deleteSubscriptionLocked does the work of deleteSubscription: it stops the
+// subscription, removes it from Subs, which frees its place under
+// MaxSubscriptions and MaxSubscriptionsPerSession, and deletes its monitored
+// items. s.Mu must be held.
+func (s *SubscriptionService) deleteSubscriptionLocked(id uint32, sub *Subscription) {
 	cur, ok := s.Subs[id]
 	if !ok || (sub != nil && cur != sub) {
 		return
@@ -123,38 +130,57 @@ func (s *SubscriptionService) deleteSubscription(id uint32, sub *Subscription) {
 
 	// ask the monitored item service to purge out any items that use this subscription
 	s.srv.MonitoredItemService.DeleteSub(id)
-
 }
 
-// deleteSessionSubscriptions removes every subscription the session owns,
-// through the same delete path the DeleteSubscriptions service takes. A
-// close with deleteSubscriptions=true demands this (OPC 10000-4 §5.7.4.2
-// Table 19); a close without it keeps the subscriptions, and they expire
-// on their own lifetime. Each delete runs in a goroutine of its own, the
-// DeleteSubscriptions handler's own pattern (`go s.DeleteSubscription(subid)`
-// below): DeleteSubscription can wait on the monitored item service's
-// lock, which a subscriber wedged in notify() holds, and CloseSession runs
-// on the one monitor goroutine every client's request passes through, so
-// a synchronous delete would block every client behind the close - the
-// same deadlock family as the published 28g2 one.
-func (s *SubscriptionService) deleteSessionSubscriptions(sess *session) {
-	if sess == nil {
-		return
+// DeleteSessionSubscriptions deletes every subscription of the session with
+// the given authentication token and returns their ids. CloseSession calls it
+// when deleteSubscriptions is TRUE (Part 4 §5.7.4.2, Table 19); a server that
+// installs its own CloseSession handler can call it to do the same. The
+// subscriptions are gone, and their places under MaxSubscriptions and
+// MaxSubscriptionsPerSession are free, when it returns.
+func (s *SubscriptionService) DeleteSessionSubscriptions(authToken *ua.NodeID) []uint32 {
+	if authToken == nil {
+		return nil
 	}
+	token := authToken.String()
+
 	s.Mu.Lock()
-	ids := make([]uint32, 0, len(s.Subs))
+	defer s.Mu.Unlock()
+
+	var ids []uint32
 	for id, sub := range s.Subs {
-		if sub.Session == sess {
+		if sub.Session != nil && sub.Session.AuthTokenID.String() == token {
 			ids = append(ids, id)
 		}
 	}
-	s.Mu.Unlock()
-	// DeleteSubscription takes s.Mu itself, so every goroutine waits for
-	// this function's lock to be released before it deletes - the same
-	// handoff the DeleteSubscriptions handler's lock performs.
 	for _, id := range ids {
-		go s.DeleteSubscription(id)
+		s.deleteSubscriptionLocked(id, nil)
 	}
+	return ids
+}
+
+// limitReached reports whether one more Subscription for session would exceed
+// MaxSubscriptions or MaxSubscriptionsPerSession. A Subscription counts from
+// the CreateSubscription that returns it until it is removed from Subs.
+// s.Mu must be held.
+func (s *SubscriptionService) limitReached(session *session) bool {
+	limits := s.srv.cfg.cap
+	if limits.MaxSubscriptions > 0 && uint64(len(s.Subs)) >= uint64(limits.MaxSubscriptions) {
+		return true
+	}
+	if limits.MaxSubscriptionsPerSession == 0 || session == nil {
+		return false
+	}
+	var n uint32
+	for _, sub := range s.Subs {
+		if sub.Session == session {
+			n++
+			if n >= limits.MaxSubscriptionsPerSession {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // answerOutstandingPublishes answers every Publish request still queued on
@@ -243,6 +269,9 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 	session := s.srv.Session(r.Header())
 	if session == nil {
 		return nil, ua.StatusBadSessionIDInvalid
+	}
+	if s.limitReached(session) {
+		return nil, ua.StatusBadTooManySubscriptions
 	}
 
 	newsubid := s.nextID()
@@ -435,9 +464,9 @@ func (s *SubscriptionService) DeleteSubscriptions(sc *uasc.SecureChannel, r ua.R
 			results[i] = ua.StatusBadSessionIDInvalid
 			continue
 		}
-		// delete subscription gets the lock so we set them up to run in the background
-		// once this function releases its lock
-		go s.DeleteSubscription(subid)
+		// The subscription is gone, and its place under the subscription
+		// limits is free, before the response is sent.
+		s.deleteSubscriptionLocked(subid, nil)
 		results[i] = ua.StatusOK
 	}
 	return &ua.DeleteSubscriptionsResponse{
