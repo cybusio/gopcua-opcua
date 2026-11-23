@@ -123,9 +123,12 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 	defer s.Mu.Unlock()
 
 	// Part 4 §7.32: the authenticationToken must name an existing session.
+	// The ServiceFault carries the requestHandle of the request (§7.34).
 	session := s.srv.Session(r.Header())
 	if session == nil {
-		return nil, ua.StatusBadSessionIDInvalid
+		return &ua.ServiceFault{
+			ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusBadSessionIDInvalid),
+		}, nil
 	}
 
 	newsubid := s.nextID()
@@ -295,8 +298,12 @@ func (s *SubscriptionService) DeleteSubscriptions(sc *uasc.SecureChannel, r ua.R
 	}
 	session := s.srv.Session(req.Header())
 	if session == nil {
-		// A token that names no session owns nothing: Bad_SessionIdInvalid.
-		return nil, ua.StatusBadSessionIDInvalid
+		// A token that names no session owns nothing: Bad_SessionIdInvalid,
+		// in a ServiceFault with the requestHandle of the request
+		// (Part 4 §7.34).
+		return &ua.ServiceFault{
+			ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusBadSessionIDInvalid),
+		}, nil
 	}
 
 	s.Mu.Lock()
