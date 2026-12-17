@@ -29,14 +29,14 @@ func (panickingBody) Encode() ([]byte, error) {
 	panic("panickingBody: Encode")
 }
 
-// TestUnsentMessageKeepsSequenceNumber sends a message, then one that fails
-// before a chunk of it is written, then another message, and reads the
+// TestUnsentResponseKeepsSequenceNumber sends a response, then one that fails
+// before a byte of it is written, then another response, and reads the
 // SequenceNumbers that reach the connection. A message draws its number when
 // it is built, before it is encoded; if the failed one kept it, the message
 // after it would skip a number. OPC 10000-6 §6.7.2.4 requires the number to be
 // "incremented by exactly one for each MessageChunk sent", and a receiver that
 // checks it fails the channel on the gap.
-func TestUnsentMessageKeepsSequenceNumber(t *testing.T) {
+func TestUnsentResponseKeepsSequenceNumber(t *testing.T) {
 	value := func(body any) *ua.DataValue {
 		v := ua.MustVariant(int32(1))
 		if body != nil {
@@ -48,13 +48,6 @@ func TestUnsentMessageKeepsSequenceNumber(t *testing.T) {
 		}
 		return &ua.DataValue{EncodingMask: ua.DataValueValue, Value: v}
 	}
-	request := func(body any) *ua.WriteRequest {
-		return &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{
-			NodeID:      ua.NewNumericNodeID(1, 1),
-			AttributeID: ua.AttributeIDValue,
-			Value:       value(body),
-		}}}
-	}
 	response := func(body any) *ua.ReadResponse {
 		return &ua.ReadResponse{
 			ResponseHeader: &ua.ResponseHeader{},
@@ -62,20 +55,14 @@ func TestUnsentMessageKeepsSequenceNumber(t *testing.T) {
 		}
 	}
 
-	// send sends one message whose value has the given ExtensionObject body,
-	// or a plain value if body is nil.
+	// send sends one response whose value has the given ExtensionObject
+	// body, or a plain value if body is nil. Requests are covered by the
+	// tests of sendAsyncWithTimeout.
 	type send func(ctx context.Context, s *SecureChannel, instance *channelInstance, reqID uint32, body any) error
 	paths := []struct {
 		name string
 		send send
 	}{
-		{
-			name: "request",
-			send: func(ctx context.Context, s *SecureChannel, instance *channelInstance, reqID uint32, body any) error {
-				_, err := s.sendAsyncWithTimeout(ctx, request(body), reqID, instance, nil, false, chunkedResponseTestTimeout)
-				return err
-			},
-		},
 		{
 			name: "response",
 			send: func(ctx context.Context, s *SecureChannel, instance *channelInstance, reqID uint32, body any) error {

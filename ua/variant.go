@@ -15,6 +15,10 @@ import (
 var (
 	// MaxVariantArrayLength sets a limit on the number of elements in array
 	MaxVariantArrayLength = 0xffff
+
+	// MaxVariantArrayDimensions sets a limit on the number of dimensions of
+	// a multi-dimensional array. The default is 32.
+	MaxVariantArrayDimensions = 32
 )
 
 const (
@@ -116,7 +120,12 @@ func (m *Variant) Value() interface{} {
 
 // Decode implements the codec interface.
 func (m *Variant) Decode(b []byte) (int, error) {
-	buf := NewBuffer(b)
+	return m.decode(b, 0)
+}
+
+// decode implements nestedDecoder.
+func (m *Variant) decode(b []byte, depth int) (int, error) {
+	buf := newBuffer(b, depth)
 	m.mask = buf.ReadByte()
 
 	// a null value specifies that no other fields are encoded
@@ -125,9 +134,26 @@ func (m *Variant) Decode(b []byte) (int, error) {
 	}
 
 	// check the type
+	//
+	// OPC 10000-6 §5.2.2.16: "The built-in Type Ids 26 through 31 are not
+	// currently assigned but may be used in the future. Decoders shall
+	// accept these IDs, assume the Value contains a ByteString or an array
+	// of ByteStrings and pass both onto the application. Encoders shall not
+	// use these IDs." Like open62541, which normalizes these ids to
+	// ByteString and does not retain the original reserved id, gopcua
+	// decodes such a Variant as a ByteString rather than keeping the wire
+	// id, because a retained id would make a re-encode write an id the
+	// clause forbids encoders to use.
+	//
+	// A type id above 31 is invalid, and the decoder reports it wrapped in
+	// StatusBadDecodingError. That rule is gopcua's own; the clause says
+	// nothing about ids above the unassigned range.
+	if m.Type() >= 26 && m.Type() <= 31 {
+		m.mask = m.mask&0xc0 | byte(TypeIDByteString)
+	}
 	typ, ok := variantTypeIDToType[m.Type()]
 	if !ok {
-		return buf.Pos(), errors.Errorf("invalid type id: %d", m.Type())
+		return buf.Pos(), errors.Errorf("invalid type id %d: %w", m.Type(), StatusBadDecodingError)
 	}
 
 	// read single value and return
@@ -170,6 +196,11 @@ func (m *Variant) Decode(b []byte) (int, error) {
 	if m.Has(VariantArrayDimensions) {
 		m.arrayDimensionsLength = buf.ReadInt32()
 		if m.arrayDimensionsLength < 0 {
+			return buf.Pos(), StatusBadEncodingLimitsExceeded
+		}
+		// the number of dimensions is an implementation limit, see
+		// MaxVariantArrayDimensions
+		if int(m.arrayDimensionsLength) > MaxVariantArrayDimensions {
 			return buf.Pos(), StatusBadEncodingLimitsExceeded
 		}
 		// arrayDimensionsLength comes straight off the wire and sizes the
@@ -335,12 +366,10 @@ func (m *Variant) decodeValue(buf *Buffer) interface{} {
 		buf.ReadStruct(v)
 		return v
 	case TypeIDVariant:
-		// todo(fs): limit recursion depth to 100
 		v := new(Variant)
 		buf.ReadStruct(v)
 		return v
 	case TypeIDDiagnosticInfo:
-		// todo(fs): limit recursion depth to 100
 		v := new(DiagnosticInfo)
 		buf.ReadStruct(v)
 		return v
@@ -368,7 +397,9 @@ func (m *Variant) Encode() ([]byte, error) {
 		buf.WriteInt32(m.arrayLength)
 	}
 
-	m.encode(buf, reflect.ValueOf(m.value))
+	if err := m.encode(buf, reflect.ValueOf(m.value)); err != nil {
+		return nil, err
+	}
 
 	if m.Has(VariantArrayDimensions) {
 		buf.WriteInt32(m.arrayDimensionsLength)
@@ -381,18 +412,27 @@ func (m *Variant) Encode() ([]byte, error) {
 }
 
 // encode recursively writes the values to the buffer.
-func (m *Variant) encode(buf *Buffer, val reflect.Value) {
-	if val.Kind() != reflect.Slice || m.Type() == TypeIDByteString {
-		m.encodeValue(buf, val.Interface())
-		return
+func (m *Variant) encode(buf *Buffer, val reflect.Value) error {
+	// A scalar ByteString is itself a []byte, so for the ByteString type
+	// the slice check alone cannot tell a scalar value from an array of
+	// values: only a []byte is a single ByteString, any deeper slice
+	// holds elements (OPC 10000-6 §5.2.2.16, §5.2.2.7).
+	if val.Kind() != reflect.Slice ||
+		(m.Type() == TypeIDByteString && val.Type() == reflect.TypeOf([]byte{})) {
+		return m.encodeValue(buf, val.Interface())
 	}
 	for i := 0; i < val.Len(); i++ {
-		m.encode(buf, val.Index(i))
+		if err := m.encode(buf, val.Index(i)); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-// encodeValue writes a single value of the base type to the buffer.
-func (m *Variant) encodeValue(buf *Buffer, v interface{}) {
+// encodeValue writes a single value of the base type to the buffer. A
+// value with no case below cannot be encoded, so it is reported as an
+// error instead of silently writing no bytes.
+func (m *Variant) encodeValue(buf *Buffer, v interface{}) error {
 	switch x := v.(type) {
 	case bool:
 		buf.WriteBool(x)
@@ -444,7 +484,10 @@ func (m *Variant) encodeValue(buf *Buffer, v interface{}) {
 		buf.WriteStruct(x)
 	case *DiagnosticInfo:
 		buf.WriteStruct(x)
+	default:
+		return errors.Errorf("invalid variant value type %T", v)
 	}
+	return nil
 }
 
 // errUnbalancedSlice indicates a multi-dimensional array has different

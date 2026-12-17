@@ -177,6 +177,94 @@ func TestSubscriptionPublishesMoreNotifications(t *testing.T) {
 	}
 }
 
+// A publish response that cannot be sent, because the channel of its Publish
+// request is gone, does not end the subscription and loses nothing: the
+// notifications taken from the queues for it go out with the next Publish
+// request under the same sequence number, before the values still queued,
+// and without waiting for the publishing interval.
+func TestSubscriptionKeepsNotificationsOfUnsentResponse(t *testing.T) {
+	const interval = time.Second
+	qt := newQueueTest(t, MaxNotificationsPerPublish(2))
+	nodeID := qt.node("value")
+	qt.create(nodeID, 1, 10, true) // queues the initial value 0
+	qt.set(nodeID, 1, 2, 3)
+
+	type sent struct {
+		reqID uint32
+		resp  *ua.PublishResponse
+		at    time.Time
+	}
+	attempts := make(chan sent, 10)
+	sub := qt.sub
+	sub.RevisedPublishingInterval = float64(interval / time.Millisecond)
+	sub.RevisedLifetimeCount = 100
+	sub.RevisedMaxKeepAliveCount = 100
+	failed := false
+	sub.send = func(reqID uint32, resp ua.Response) error {
+		attempts <- sent{reqID, resp.(*ua.PublishResponse), time.Now()}
+		if !failed {
+			failed = true
+			return ua.StatusBadSecureChannelClosed
+		}
+		return nil
+	}
+	for i := uint32(1); i <= 3; i++ {
+		qt.sess.PublishRequests <- PubReq{
+			Req: &ua.PublishRequest{RequestHeader: &ua.RequestHeader{RequestHandle: i}},
+			ID:  i,
+		}
+	}
+	sub.Mu.Lock()
+	sub.running = true
+	sub.Mu.Unlock()
+	sub.Start()
+	defer qt.srv.SubscriptionService.DeleteSubscription(sub.ID)
+
+	want := []struct {
+		values []int32
+		more   bool
+		seq    uint32
+	}{
+		{[]int32{0, 1}, true, 1}, // this one fails to send
+		{[]int32{0, 1}, true, 1},
+		{[]int32{2, 3}, false, 2},
+	}
+	var first time.Time
+	for i, w := range want {
+		var s sent
+		select {
+		case s = <-attempts:
+		case <-time.After(5 * interval):
+			t.Fatalf("response %d: timeout", i+1)
+		}
+		if first.IsZero() {
+			first = s.at
+		}
+		if s.reqID != uint32(i+1) || s.resp.MoreNotifications != w.more || s.resp.NotificationMessage.SequenceNumber != w.seq {
+			t.Fatalf("response %d: request %d moreNotifications %v sequence number %d, want request %d moreNotifications %v sequence number %d",
+				i+1, s.reqID, s.resp.MoreNotifications, s.resp.NotificationMessage.SequenceNumber, i+1, w.more, w.seq)
+		}
+		dcn := s.resp.NotificationMessage.NotificationData[0].Value.(*ua.DataChangeNotification)
+		var got []int32
+		for _, n := range dcn.MonitoredItems {
+			got = append(got, n.Value.Value.Value().(int32))
+		}
+		if !slices.Equal(got, w.values) {
+			t.Fatalf("response %d: got values %v, want %v", i+1, got, w.values)
+		}
+	}
+	if d := time.Since(first); d >= interval/2 {
+		t.Fatalf("the notifications of the unsent response took %v, want less than half the publishing interval %v", d, interval)
+	}
+
+	qt.srv.SubscriptionService.Mu.Lock()
+	_, ok := qt.srv.SubscriptionService.Subs[sub.ID]
+	qt.srv.SubscriptionService.Mu.Unlock()
+	if !ok {
+		t.Fatal("the subscription ended after a response could not be sent")
+	}
+}
+
 // BenchmarkDrainQueues takes 100 values from 100 queues of 5000 values each,
 // as a publish response with a limit of 100 would, and queues 100 new ones.
 func BenchmarkDrainQueues(b *testing.B) {

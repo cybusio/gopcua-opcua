@@ -2,12 +2,34 @@ package server
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
 )
+
+const (
+	// fastest publishing interval the server supports, in ms
+	minPublishingInterval = 1.0
+	// slowest publishing interval the server supports, in ms
+	maxPublishingInterval = float64(math.MaxInt64 / int64(time.Millisecond))
+)
+
+// revisePublishingInterval returns the publishing interval the server will
+// use, in ms. Values the publishing ticker cannot represent (0, negative,
+// NaN, sub-ms, overflow) are revised to the nearest supported interval; see
+// OPC 10000-4 §5.14.2.2.
+func revisePublishingInterval(requested float64) float64 {
+	if math.IsNaN(requested) || requested < minPublishingInterval {
+		return minPublishingInterval
+	}
+	if requested > maxPublishingInterval {
+		return maxPublishingInterval
+	}
+	return requested
+}
 
 // SubscriptionService implements the Subscription Service Set.
 //
@@ -18,44 +40,44 @@ type SubscriptionService struct {
 	Mu   sync.Mutex
 	Subs map[uint32]*Subscription
 
-	// lastID is the last subscription id handed out. It is guarded by Mu.
-	lastID uint32
-}
-
-// nextID returns the next subscription id. Ids are unique for the entire
-// server, not just for the session (Part 4 §5.14.2.2, Table 82), and an
-// IntegerId is never 0 (Part 4 §7.19). The ids increase monotonically, so
-// the id of a deleted subscription is not handed out again until the counter
-// wraps; an id still in use is skipped. s.Mu must be held.
-func (s *SubscriptionService) nextID() uint32 {
-	for {
-		s.lastID++
-		if s.lastID != 0 && s.Subs[s.lastID] == nil {
-			return s.lastID
-		}
-	}
+	// id is the last subscription id handed out. OPC 10000-4 §5.14.2
+	// requires the SubscriptionId to be unique on the server, so the
+	// counter only grows and an id is never handed out twice.
+	id uint32
 }
 
 // get rid of all references to a subscription and all monitored items that are pointed at this subscription.
 func (s *SubscriptionService) DeleteSubscription(id uint32) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.deleteSubscriptionLocked(id)
+	s.deleteSubscription(id, nil)
 }
 
-// deleteSubscriptionLocked stops the subscription with the given id, removes
-// it from Subs, which frees its place under MaxSubscriptions and
-// MaxSubscriptionsPerSession, and deletes its monitored items. s.Mu must be
-// held.
-func (s *SubscriptionService) deleteSubscriptionLocked(id uint32) {
-	sub, ok := s.Subs[id]
-	if ok {
-		sub.Mu.Lock()
-		if sub.running {
-			sub.running = false
-			close(sub.shutdown)
+// deleteSubscription removes the subscription registered under id together
+// with its monitored items. A subscription that removes itself passes its own
+// pointer and is then only removed while it is still the one registered
+// under id, so its expiry cannot take a newer subscription with it
+// (OPC 10000-4 §5.14.2).
+func (s *SubscriptionService) deleteSubscription(id uint32, sub *Subscription) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.deleteSubscriptionLocked(id, sub)
+}
+
+// deleteSubscriptionLocked does the work of deleteSubscription: it stops the
+// subscription, removes it from Subs, which frees its place under
+// MaxSubscriptions and MaxSubscriptionsPerSession, and deletes its monitored
+// items. s.Mu must be held.
+func (s *SubscriptionService) deleteSubscriptionLocked(id uint32, sub *Subscription) {
+	cur, ok := s.Subs[id]
+	if !ok || (sub != nil && cur != sub) {
+		return
+	}
+	if cur != nil {
+		cur.Mu.Lock()
+		if cur.running {
+			cur.running = false
+			close(cur.shutdown)
 		}
-		sub.Mu.Unlock()
+		cur.Mu.Unlock()
 	}
 
 	delete(s.Subs, id)
@@ -64,17 +86,6 @@ func (s *SubscriptionService) deleteSubscriptionLocked(id uint32) {
 	// s.Mu stays held, so DeleteSub takes MonitoredItemService.Mu inside it
 	// (see the lock order on MonitoredItemService).
 	s.srv.MonitoredItemService.DeleteSub(id)
-}
-
-// endSubscription deletes sub when its background task ends. It does
-// nothing when sub was deleted already, so that a later subscription with
-// the same id is left in place.
-func (s *SubscriptionService) endSubscription(sub *Subscription) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	if s.Subs[sub.ID] == sub {
-		s.deleteSubscriptionLocked(sub.ID)
-	}
 }
 
 // DeleteSessionSubscriptions deletes every subscription of the session with
@@ -99,7 +110,7 @@ func (s *SubscriptionService) DeleteSessionSubscriptions(authToken *ua.NodeID) [
 		}
 	}
 	for _, id := range ids {
-		s.deleteSubscriptionLocked(id)
+		s.deleteSubscriptionLocked(id, nil)
 	}
 	return ids
 }
@@ -128,6 +139,34 @@ func (s *SubscriptionService) limitReached(session *session) bool {
 	return false
 }
 
+// nextID returns the next free subscription id. Callers hold s.Mu.
+// OPC 10000-4 §5.14.2: the SubscriptionId is unique on the server, so the
+// counter only grows; 0 is never handed out and, should the counter wrap,
+// so is any id that is still in use.
+func (s *SubscriptionService) nextID() uint32 {
+	for {
+		s.id++
+		if s.id == 0 {
+			s.id = 1
+		}
+		if _, ok := s.Subs[s.id]; !ok {
+			return s.id
+		}
+	}
+}
+
+// hasSubscriptions reports whether the session owns at least one subscription.
+func (s *SubscriptionService) hasSubscriptions(session *session) bool {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	for _, sub := range s.Subs {
+		if sub.Session == session {
+			return true
+		}
+	}
+	return false
+}
+
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2
 func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
 	if s.srv.cfg.logger != nil {
@@ -142,20 +181,14 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
-	// A Subscription serves the Publish requests of the Session whose
-	// authenticationToken created it (Part 4 v1.05 §5.14.1.1, §7.32). When the
-	// token identifies no Session, the request is answered with a ServiceFault
-	// Bad_SessionIdInvalid (§7.34, §7.38.2 Table 178) and no Subscription is
-	// created or started. The Session is looked up while s.Mu is held: a
-	// Session closed concurrently either owns the new Subscription before a
-	// deletion of its Subscriptions under s.Mu runs, or is not found here.
-	session := s.srv.Session(req.RequestHeader)
+	// Part 4 §7.32: the authenticationToken must name an existing session.
+	// The ServiceFault carries the requestHandle of the request (§7.34).
+	session := s.srv.Session(r.Header())
 	if session == nil {
 		return &ua.ServiceFault{
 			ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusBadSessionIDInvalid),
 		}, nil
 	}
-
 	if s.limitReached(session) {
 		return &ua.ServiceFault{
 			ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusBadTooManySubscriptions),
@@ -173,7 +206,7 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 	sub.Session = session
 	sub.Channel = sc
 	sub.ID = newsubid
-	sub.RevisedPublishingInterval = req.RequestedPublishingInterval
+	sub.RevisedPublishingInterval = revisePublishingInterval(req.RequestedPublishingInterval)
 	sub.RevisedLifetimeCount = req.RequestedLifetimeCount
 	sub.RevisedMaxKeepAliveCount = req.RequestedMaxKeepAliveCount
 	sub.MaxNotificationsPerPublish = req.MaxNotificationsPerPublish
@@ -192,7 +225,7 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 			AdditionalHeader:   ua.NewExtensionObject(nil),
 		},
 		SubscriptionID:            uint32(newsubid),
-		RevisedPublishingInterval: req.RequestedPublishingInterval,
+		RevisedPublishingInterval: sub.RevisedPublishingInterval,
 		RevisedLifetimeCount:      req.RequestedLifetimeCount,
 		RevisedMaxKeepAliveCount:  req.RequestedMaxKeepAliveCount,
 	}
@@ -266,8 +299,20 @@ func (s *SubscriptionService) Publish(sc *uasc.SecureChannel, r ua.Request, reqI
 		return response, nil
 	}
 
+	// Part 4, 5.14.5: a session without subscriptions gets Bad_NoSubscription
+	// right away. Queueing the request would leave the client waiting forever.
+	if !s.hasSubscriptions(session) {
+		return &ua.PublishResponse{
+			ResponseHeader:           responseHeader(req.RequestHeader.RequestHandle, ua.StatusBadNoSubscription),
+			NotificationMessage:      &ua.NotificationMessage{NotificationData: []*ua.ExtensionObject{}},
+			AvailableSequenceNumbers: []uint32{},
+			Results:                  []ua.StatusCode{},
+			DiagnosticInfos:          []*ua.DiagnosticInfo{},
+		}, nil
+	}
+
 	select {
-	case session.PublishRequests <- PubReq{Req: req, ID: reqID}:
+	case session.PublishRequests <- PubReq{Req: req, ID: reqID, channel: sc}:
 	default:
 		if s.srv.cfg.logger != nil {
 			s.srv.cfg.logger.Warn("Too many publish reqs.")
@@ -318,10 +363,9 @@ func (s *SubscriptionService) DeleteSubscriptions(sc *uasc.SecureChannel, r ua.R
 	}
 	session := s.srv.Session(req.Header())
 	if session == nil {
-		// Only Subscriptions of the Client's Session can be deleted
-		// (Part 4 v1.05 §5.14.8.1). Without a Session the request is answered
-		// with a ServiceFault Bad_SessionIdInvalid (§7.34, §7.38.2 Table 178)
-		// before any subscriptionId is looked at.
+		// A token that names no session owns nothing: Bad_SessionIdInvalid,
+		// in a ServiceFault with the requestHandle of the request
+		// (Part 4 §7.34).
 		return &ua.ServiceFault{
 			ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusBadSessionIDInvalid),
 		}, nil
@@ -348,7 +392,7 @@ func (s *SubscriptionService) DeleteSubscriptions(sc *uasc.SecureChannel, r ua.R
 		}
 		// The subscription is gone, and its place under the subscription
 		// limits is free, before the response is sent.
-		s.deleteSubscriptionLocked(subid)
+		s.deleteSubscriptionLocked(subid, nil)
 		results[i] = ua.StatusOK
 	}
 	return &ua.DeleteSubscriptionsResponse{
@@ -371,6 +415,20 @@ type PubReq struct {
 
 	// The request ID (from the header) of the publish request.  This has to be used when replying.
 	ID uint32
+
+	// The secure channel the publish request arrived on. The response has to
+	// go back on this channel: a client that lost its connection re-activates
+	// the session on a new secure channel and keeps publishing from there, while
+	// the subscription was created on the old, now dead, channel.
+	channel *uasc.SecureChannel
+}
+
+// channelFor returns the secure channel a publish response has to be sent on.
+func (s *Subscription) channelFor(pubreq PubReq) *uasc.SecureChannel {
+	if pubreq.channel != nil {
+		return pubreq.channel
+	}
+	return s.Channel
 }
 
 // This is the type that with its run() function will work in the bakground fullfilling subscription
@@ -424,7 +482,7 @@ func NewSubscription() *Subscription {
 }
 
 func (s *Subscription) Update(req *ua.ModifySubscriptionRequest) {
-	s.RevisedPublishingInterval = req.RequestedPublishingInterval
+	s.RevisedPublishingInterval = revisePublishingInterval(req.RequestedPublishingInterval)
 	s.RevisedLifetimeCount = req.RequestedLifetimeCount
 	s.RevisedMaxKeepAliveCount = req.RequestedMaxKeepAliveCount
 	s.MaxNotificationsPerPublish = req.MaxNotificationsPerPublish
@@ -460,15 +518,16 @@ func (s *Subscription) keepalive(pubreq PubReq) error {
 		Results:                  []ua.StatusCode{},
 		DiagnosticInfos:          []*ua.DiagnosticInfo{},
 	}
-	return s.sendResponse(pubreq.ID, response)
+	return s.sendResponse(pubreq, response)
 }
 
-// sendResponse sends a publish response for the request with the given id.
-func (s *Subscription) sendResponse(reqID uint32, resp ua.Response) error {
+// sendResponse answers the publish request pubreq with resp, on the secure
+// channel the request arrived on.
+func (s *Subscription) sendResponse(pubreq PubReq, resp ua.Response) error {
 	if s.send != nil {
-		return s.send(reqID, resp)
+		return s.send(pubreq.ID, resp)
 	}
-	return s.Channel.SendResponseWithContext(context.Background(), reqID, resp)
+	return s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, resp)
 }
 
 // notificationLimit returns the largest number of notifications for the next
@@ -492,7 +551,7 @@ func (s *Subscription) run() {
 		if s.srv.srv.cfg.logger != nil {
 			s.srv.srv.cfg.logger.Info("Subscription %d shutting down.", s.ID)
 		}
-		s.srv.endSubscription(s)
+		s.srv.deleteSubscription(s.ID, s)
 	}()
 
 	keepalive_counter := 0
@@ -518,11 +577,16 @@ func (s *Subscription) run() {
 	// with the next publish request without waiting for the interval, so we skip L0 (Part 4 §5.14.1.2,
 	// Table 79 rows 5 and 10: a Publish request received while MoreNotifications is TRUE returns notifications;
 	// §5.14.1.4 Table 81, ReturnNotifications).
+	//
+	// When a publish response could not be sent (the channel of its publish request is gone), its
+	// notifications are kept in unsent and go out, under the same sequence number, with the next publish
+	// request, again without waiting for the interval.
 	more := false
+	var unsent []*ua.MonitoredItemNotification
 	for {
 		// Collect notifications until our publication interval is ready
 	L0:
-		for !more {
+		for !more && unsent == nil {
 			select {
 			case <-s.shutdown:
 				return
@@ -535,12 +599,13 @@ func (s *Subscription) run() {
 						keepalive_counter = 0
 						select {
 						case pubreq := <-s.Session.PublishRequests:
-							err := s.keepalive(pubreq)
-							if err != nil {
+							// A send error only means this publish request cannot be answered
+							// (its channel is gone). The subscription belongs to the session,
+							// not to the channel: it only expires via the lifetime counter.
+							if err := s.keepalive(pubreq); err != nil {
 								if s.srv.srv.cfg.logger != nil {
 									s.srv.srv.cfg.logger.Warn("problem sending keepalive to subscription #%d: %v", s.ID, err)
 								}
-								return
 							}
 						default:
 							lifetime_counter++
@@ -585,19 +650,23 @@ func (s *Subscription) run() {
 		lifetime_counter = 0
 		keepalive_counter = 0
 
-		// Take the values queued since the last publish response, in sample order, as many as
-		// the client and the server allow in one response.
-		var final_items []*ua.MonitoredItemNotification
-		final_items, more = s.drainQueues(s.notificationLimit())
+		// Take the notifications of a response that could not be sent, or else the values queued
+		// since the last publish response, in sample order, as many as the client and the server
+		// allow in one response.
+		final_items := unsent
+		unsent = nil
+		if final_items == nil {
+			final_items, more = s.drainQueues(s.notificationLimit())
+		}
 		if len(final_items) == 0 {
 			// The items that held the queued values were deleted in the meantime: answer with a
 			// keep-alive (Part 4 §5.14.1.2, Table 79 row 11: no notifications available). Table 79
 			// has no row for this while MoreNotifications is TRUE; a keep-alive is sent then too.
+			// A send error only means this publish request cannot be answered.
 			if err := s.keepalive(pubreq); err != nil {
 				if s.srv.srv.cfg.logger != nil {
 					s.srv.srv.cfg.logger.Warn("problem sending keepalive to subscription #%d: %v", s.ID, err)
 				}
-				return
 			}
 			continue
 		}
@@ -648,13 +717,20 @@ func (s *Subscription) run() {
 			Results:                  []ua.StatusCode{},
 			DiagnosticInfos:          []*ua.DiagnosticInfo{},
 		}
-		err := s.sendResponse(pubreq.ID, response)
-		if err != nil {
-			if s.srv.srv.cfg.logger != nil {
-				s.srv.srv.cfg.logger.Error("problem sending channel response: %v", err)
-				s.srv.srv.cfg.logger.Error("Killing subscription %d", s.ID)
+		if err := s.sendResponse(pubreq, response); err != nil {
+			// The channel of this publish request is gone (the client reconnected
+			// or went away). Keep the notifications and their sequence number for
+			// the next publish request, so the client sees no gap; the
+			// subscription only expires via the lifetime counter.
+			unsent = final_items
+			s.SequenceID--
+			if s.SequenceID == 0 {
+				s.SequenceID = ^uint32(0)
 			}
-			return
+			if s.srv.srv.cfg.logger != nil {
+				s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
+			}
+			continue
 		}
 		if s.srv.srv.cfg.logger != nil {
 			s.srv.srv.cfg.logger.Debug("Published %d items OK for %d", len(final_items), s.ID)
