@@ -252,7 +252,7 @@ func TestRegisterConnAfterClose(t *testing.T) {
 	conn, err := uacp.NewConn(server, nil)
 	require.NoError(t, err)
 
-	cb := newChannelBroker(nil)
+	cb := newChannelBroker(nil, nil)
 	require.NoError(t, cb.Close())
 
 	returned := make(chan error, 1)

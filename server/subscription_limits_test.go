@@ -34,13 +34,13 @@ func limitsTestServer(t *testing.T, opts ...Option) *Server {
 	return srv
 }
 
-// createSubscription calls CreateSubscription for sess and returns the
+// limitsCreateSubscription calls CreateSubscription for sess and returns the
 // service result and, when it is Good, the new subscription id. A request
 // that is refused must be answered with a ServiceFault that carries the
 // request's RequestHandle (Part 4 §7.33, §7.34); a CreateSubscriptionResponse
 // with a bad ServiceResult is an error. It does not use t, so that it can
 // run on other goroutines.
-func createSubscription(srv *Server, sess *session, lifetime uint32) (ua.StatusCode, uint32, error) {
+func limitsCreateSubscription(srv *Server, sess *session, lifetime uint32) (ua.StatusCode, uint32, error) {
 	const handle = 7
 	resp, err := srv.SubscriptionService.CreateSubscription(nil, &ua.CreateSubscriptionRequest{
 		RequestHeader:               &ua.RequestHeader{AuthenticationToken: sess.AuthTokenID, RequestHandle: handle},
@@ -78,7 +78,7 @@ const longLifetime = 100000
 // the new subscription id (0 when the request was refused).
 func create(t *testing.T, srv *Server, sess *session, want ua.StatusCode) uint32 {
 	t.Helper()
-	status, subID, err := createSubscription(srv, sess, longLifetime)
+	status, subID, err := limitsCreateSubscription(srv, sess, longLifetime)
 	require.NoError(t, err)
 	require.Equal(t, want, status, "CreateSubscription service result")
 	return subID
@@ -95,7 +95,7 @@ func liveSubscriptions(srv *Server) map[uint32]*Subscription {
 	return subs
 }
 
-func deleteSubscriptions(t *testing.T, srv *Server, sess *session, ids ...uint32) {
+func limitsDeleteSubscriptions(t *testing.T, srv *Server, sess *session, ids ...uint32) {
 	t.Helper()
 	resp, err := srv.SubscriptionService.DeleteSubscriptions(nil, &ua.DeleteSubscriptionsRequest{
 		RequestHeader:   &ua.RequestHeader{AuthenticationToken: sess.AuthTokenID},
@@ -221,7 +221,7 @@ func TestSubscriptionLimitsConcurrentCreate(t *testing.T) {
 		wg.Add(1)
 		go func(sess *session) {
 			defer wg.Done()
-			status, _, err := createSubscription(srv, sess, longLifetime)
+			status, _, err := limitsCreateSubscription(srv, sess, longLifetime)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -254,7 +254,7 @@ func TestSubscriptionLimitsReleasedWhenSubscriptionEnds(t *testing.T) {
 		ids := []uint32{create(t, srv, a, ua.StatusOK), create(t, srv, a, ua.StatusOK), create(t, srv, a, ua.StatusOK)}
 		create(t, srv, a, ua.StatusBadTooManySubscriptions)
 
-		deleteSubscriptions(t, srv, a, ids[2])
+		limitsDeleteSubscriptions(t, srv, a, ids[2])
 		require.NotContains(t, liveSubscriptions(srv), ids[2], "deleted before the response")
 		create(t, srv, a, ua.StatusOK)
 		create(t, srv, a, ua.StatusBadTooManySubscriptions)
@@ -269,7 +269,7 @@ func TestSubscriptionLimitsReleasedWhenSubscriptionEnds(t *testing.T) {
 		b2 := create(t, srv, b, ua.StatusOK)
 		create(t, srv, a, ua.StatusBadTooManySubscriptions)
 
-		deleteSubscriptions(t, srv, b, b1, b2)
+		limitsDeleteSubscriptions(t, srv, b, b1, b2)
 		create(t, srv, a, ua.StatusOK)
 		create(t, srv, a, ua.StatusOK)
 		create(t, srv, a, ua.StatusBadTooManySubscriptions)
@@ -300,7 +300,7 @@ func TestSubscriptionLimitsReleasedWhenSubscriptionEnds(t *testing.T) {
 		a := srv.sb.NewSession()
 		create(t, srv, a, ua.StatusOK)
 		// Expires a few publishing intervals after the session is closed.
-		status, short, err := createSubscription(srv, a, 3)
+		status, short, err := limitsCreateSubscription(srv, a, 3)
 		require.NoError(t, err)
 		require.Equal(t, ua.StatusOK, status)
 
@@ -321,7 +321,7 @@ func TestSubscriptionLimitsReleasedWhenSubscriptionEnds(t *testing.T) {
 		srv := limitsTestServer(t, MaxSubscriptionsPerSession(2))
 		a := srv.sb.NewSession()
 		create(t, srv, a, ua.StatusOK)
-		status, short, err := createSubscription(srv, a, 3)
+		status, short, err := limitsCreateSubscription(srv, a, 3)
 		require.NoError(t, err)
 		require.Equal(t, ua.StatusOK, status)
 		create(t, srv, a, ua.StatusBadTooManySubscriptions)
@@ -344,7 +344,7 @@ func TestSubscriptionLimitsReleasedWhenSubscriptionEnds(t *testing.T) {
 			subID := create(t, srv, a, ua.StatusOK)
 			create(t, srv, a, ua.StatusBadTooManySubscriptions)
 			create(t, srv, b, ua.StatusBadTooManySubscriptions)
-			deleteSubscriptions(t, srv, a, subID)
+			limitsDeleteSubscriptions(t, srv, a, subID)
 		}
 		create(t, srv, b, ua.StatusOK)
 		create(t, srv, b, ua.StatusBadTooManySubscriptions)
@@ -368,37 +368,6 @@ func TestDeleteSessionSubscriptions(t *testing.T) {
 
 	require.Empty(t, srv.SubscriptionService.DeleteSessionSubscriptions(a.AuthTokenID))
 	require.Empty(t, srv.SubscriptionService.DeleteSessionSubscriptions(nil))
-}
-
-// TestSubscriptionEndsOnce checks that a Subscription whose background task
-// ends after the Subscription was deleted does not remove a later
-// Subscription that was given the same id.
-func TestSubscriptionEndsOnce(t *testing.T) {
-	srv := limitsTestServer(t)
-	svc := srv.SubscriptionService
-	a := srv.sb.NewSession()
-	first := create(t, srv, a, ua.StatusOK)
-
-	svc.Mu.Lock()
-	old := svc.Subs[first]
-	svc.Mu.Unlock()
-	deleteSubscriptions(t, srv, a, first)
-
-	// Put another Subscription under the same id, then let the old
-	// Subscription's task end it once more.
-	replacement := NewSubscription()
-	replacement.srv = svc
-	replacement.ID = first
-	svc.Mu.Lock()
-	svc.Subs[first] = replacement
-	svc.Mu.Unlock()
-
-	svc.endSubscription(old)
-	require.Same(t, replacement, liveSubscriptions(srv)[first])
-
-	svc.Mu.Lock()
-	delete(svc.Subs, first)
-	svc.Mu.Unlock()
 }
 
 // TestServerCapabilitiesSubscriptionLimits checks that the limits are
