@@ -186,6 +186,9 @@ type Listener struct {
 	l        *net.TCPListener
 	ack      *Acknowledge
 	endpoint string
+
+	// writeGuard is handed to the connections the listener creates.
+	writeGuard func() error
 }
 
 // Listen acts like net.Listen for OPC UA Connection Protocol networks.
@@ -256,7 +259,7 @@ func (l *Listener) Handshake(c *net.TCPConn, timeout time.Duration) (*Conn, erro
 			return nil, err
 		}
 	}
-	conn := &Conn{TCPConn: c, id: nextid(), ack: l.ack}
+	conn := &Conn{TCPConn: c, id: nextid(), ack: l.ack, writeGuard: l.writeGuard}
 	if err := conn.srvhandshake(l.endpoint, deadline); err != nil {
 		c.Close()
 		return nil, err
@@ -287,6 +290,14 @@ func (l *Listener) Close() error {
 	return l.l.Close()
 }
 
+// SetWriteGuard makes every connection the listener creates from now on call
+// guard before it writes to its socket, the Acknowledge and the Error messages
+// of the handshake included. See Conn.Write for what the guard does. Call it
+// before the first Accept or Handshake. nil removes the guard.
+func (l *Listener) SetWriteGuard(guard func() error) {
+	l.writeGuard = guard
+}
+
 // Addr returns the listener's network address.
 func (l *Listener) Addr() net.Addr {
 	return l.l.Addr()
@@ -303,6 +314,10 @@ type Conn struct {
 	ack *Acknowledge
 
 	closeOnce sync.Once
+
+	// writeGuard, if set, is called before every write to the socket. Only a
+	// Listener sets it.
+	writeGuard func() error
 }
 
 func NewConn(c *net.TCPConn, ack *Acknowledge) (*Conn, error) {
@@ -344,6 +359,48 @@ func (c *Conn) Close() (err error) {
 func (c *Conn) close() error {
 	debug.Printf("uacp %d: close", c.id)
 	return c.TCPConn.Close()
+}
+
+// Write writes b to the connection.
+//
+// If the Listener that created the connection has a write guard, the guard is
+// called directly before the write. When it returns an error, nothing more is
+// written, the connection is closed, and Write returns that error. On Unix
+// systems the guard is called before every write(2), so also when the socket
+// takes b in parts and after a wait for a slow peer: that wait can outlast the
+// condition the guard checks. The peer then finds the connection closed in the
+// middle of a message.
+//
+// The guard runs while Write has the connection in use, and closing a
+// connection waits for that to end. Closing it from another goroutine
+// therefore waits until the guard has returned, and a guard that closes the
+// connection it is called for, or waits for a goroutine that does, blocks
+// forever.
+//
+// Every write of this module goes through Write. Writes to the embedded
+// TCPConn, to its file or raw connection, or through net.Buffers are not
+// checked.
+func (c *Conn) Write(b []byte) (int, error) {
+	if c.writeGuard == nil {
+		return c.TCPConn.Write(b)
+	}
+	n, refused, err := writeGuarded(c.TCPConn, b, c.writeGuard)
+	if refused {
+		debug.Printf("uacp %d: write refused, closing: %v", c.id, err)
+		// Not c.Close, which does nothing if it was called before.
+		_ = c.TCPConn.Close()
+	}
+	return n, err
+}
+
+// ReadFrom writes the data it reads from r to the connection, like Write. It
+// hides the ReadFrom of the embedded TCPConn, which would bypass the guard.
+func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
+	if c.writeGuard == nil {
+		return c.TCPConn.ReadFrom(r)
+	}
+	// The struct hides ReadFrom, which io.Copy would call again.
+	return io.Copy(struct{ io.Writer }{c}, r)
 }
 
 // Handshake sends Hello and waits for Acknowledge, bounded by ctx: by its
@@ -618,7 +675,7 @@ func (c *Conn) Send(typ string, msg interface{}) error {
 
 	b := append(hdr, body...)
 	if _, err := c.Write(b); err != nil {
-		return errors.Errorf("write failed: %s", err)
+		return errors.Errorf("write failed: %w", err)
 	}
 	debug.Printf("uacp %d: sent %s with %d bytes", c.id, typ, len(b))
 

@@ -65,6 +65,10 @@ type serverConfig struct {
 	productName      string
 	softwareVersion  string
 
+	// writeGuard, if set, is called before every write to a client
+	// connection. Set with WriteGuard.
+	writeGuard func() error
+
 	enabledSec  []security
 	enabledAuth []authMode
 
@@ -257,6 +261,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.l.SetWriteGuard(s.cfg.writeGuard)
 	log.Printf("Started listening on %v", s.URLs())
 
 	s.initEndpoints()
