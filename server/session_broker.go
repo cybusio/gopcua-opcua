@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,12 +19,10 @@ type session struct {
 	serverNonce       []byte
 	remoteCertificate []byte
 
-	// activated is set by a successful ActivateSession; until then
-	// sessionGate (service_handlers.go) refuses the services that need a
-	// session.
-	// Safe today because every request is dispatched on the single
-	// monitorConnections goroutine; parallel dispatch would race on it.
-	activated bool
+	// activated is set by handleService (service_handlers.go) when an
+	// ActivateSession for the session succeeds; until then sessionGate
+	// refuses the services that need a session.
+	activated atomic.Bool
 
 	PublishRequests chan PubReq
 }

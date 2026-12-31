@@ -128,6 +128,9 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 			err = ua.StatusBadServiceUnsupported
 		} else if err = s.sessionGate(typeID, req); err == nil {
 			resp, err = s.callHandler(h, sc, req, reqID)
+			if err == nil {
+				s.markActivated(req, resp)
+			}
 		}
 	}
 
@@ -244,11 +247,30 @@ func (s *Server) sessionGate(typeID uint16, req ua.Request) error {
 	if sess == nil {
 		return ua.StatusBadSessionIDInvalid
 	}
-	if !sess.activated {
+	if !sess.activated.Load() {
 		_ = s.sb.Close(hdr.AuthenticationToken)
 		return ua.StatusBadSessionNotActivated
 	}
 	return nil
+}
+
+// markActivated opens sessionGate for the session that an ActivateSession
+// request names once resp says that it was activated. It goes by the answer
+// and not by the handler that gave it, because an application can answer
+// ActivateSession with a handler of its own (RegisterHandler), which has no
+// other way to say that the session is usable.
+func (s *Server) markActivated(req ua.Request, resp ua.Response) {
+	activate, ok := req.(*ua.ActivateSessionRequest)
+	if !ok || activate.RequestHeader == nil {
+		return
+	}
+	activated, ok := resp.(*ua.ActivateSessionResponse)
+	if !ok || activated == nil || activated.ResponseHeader == nil || activated.ResponseHeader.ServiceResult != ua.StatusOK {
+		return
+	}
+	if sess := s.sb.Session(activate.RequestHeader.AuthenticationToken); sess != nil {
+		sess.activated.Store(true)
+	}
 }
 
 // isSessionGated reports whether the service runs only on a session that
