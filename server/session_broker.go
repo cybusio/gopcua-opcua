@@ -1,8 +1,9 @@
 package server
 
 import (
-	mrand "math/rand"
+	"crypto/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +23,11 @@ type session struct {
 	AuthTokenID       *ua.NodeID
 	serverNonce       []byte
 	remoteCertificate []byte
+
+	// activated is set by handleService (service_handlers.go) when an
+	// ActivateSession for the session succeeds; until then sessionGate
+	// refuses the services that need a session.
+	activated atomic.Bool
 
 	// userIdentity is the resolved user identity string set at
 	// ActivateSession time when the client presents an
@@ -67,13 +73,26 @@ func newSessionBroker(logger Logger) *sessionBroker {
 func (sb *sessionBroker) NewSession() *session {
 	s := &session{
 		ID:              ua.NewGUIDNodeID(1, uuid.New().String()),
-		AuthTokenID:     ua.NewNumericNodeID(0, uint32(mrand.Int31())),
 		PublishRequests: make(chan PubReq, 100),
 	}
 
 	sb.mu.Lock()
+	defer sb.mu.Unlock()
+
+	// The AuthenticationToken is a random 32-byte ByteString NodeID,
+	// the secret session identifier OPC 10000-4 §7.35 describes;
+	// rand.Read never fails. Re-draw while a live session holds the
+	// token: a repeated token would silently replace the earlier
+	// session in the map.
+	for {
+		b := make([]byte, 32)
+		rand.Read(b)
+		s.AuthTokenID = ua.NewByteStringNodeID(0, b)
+		if _, live := sb.s[s.AuthTokenID.String()]; !live {
+			break
+		}
+	}
 	sb.s[s.AuthTokenID.String()] = s
-	sb.mu.Unlock()
 
 	return s
 }
@@ -86,6 +105,7 @@ func (sb *sessionBroker) Close(authToken *ua.NodeID) error {
 		if sb.logger != nil {
 			sb.logger.Warn("sessionBroker.Close: error looking up session %v", authToken)
 		}
+		return ua.StatusBadSessionIDInvalid
 	}
 	delete(sb.s, authToken.String())
 

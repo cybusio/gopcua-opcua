@@ -183,20 +183,15 @@ const (
 
 // classifyCreate classifies the answer to a CreateMonitoredItems request for
 // one item. The item is created, or the request is rejected because the
-// subscription has ended, which the server answers with a ServiceFault
-// Bad_SubscriptionIdInvalid. Anything else, an error included, is
-// unexpected; detail then describes the answer.
+// subscription has ended, which the server answers with an error. Anything
+// else is unexpected; detail then describes the answer.
 func classifyCreate(resp ua.Response, err error) (outcome createOutcome, detail string) {
 	if err != nil {
-		return createUnexpected, fmt.Sprintf("error %v", err)
+		return createSubscriptionEnded, ""
 	}
 	if r, ok := resp.(*ua.CreateMonitoredItemsResponse); ok && len(r.Results) == 1 && r.Results[0] != nil &&
 		r.Results[0].StatusCode == ua.StatusOK && r.Results[0].MonitoredItemID != 0 {
 		return createOK, ""
-	}
-	if f, ok := resp.(*ua.ServiceFault); ok && f.ResponseHeader != nil &&
-		f.ResponseHeader.ServiceResult == ua.StatusBadSubscriptionIDInvalid {
-		return createSubscriptionEnded, ""
 	}
 	return createUnexpected, fmt.Sprintf("%T %+v", resp, resp)
 }

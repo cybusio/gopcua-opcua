@@ -100,6 +100,14 @@ func (c *Client) recreateSubscription(ctx context.Context, id uint32) error {
 		return ua.StatusBadSubscriptionIDInvalid
 	}
 
+	// A cleanup of monitored items (see deleteUnreportedItems) must not
+	// cross into the replacement, which can get the old numeric ID back.
+	sub.recreateMu.Lock()
+	defer sub.recreateMu.Unlock()
+	sub.paramsMu.Lock()
+	sub.generation++
+	sub.paramsMu.Unlock()
+
 	sub.recreate_delete(ctx)
 
 	// the subscription stays registered under its old id until the replacement
@@ -305,7 +313,7 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 				c.subMux.Unlock()
 
 				if !dup {
-					c.notifySubscription(ctx, sub, res.NotificationMessage)
+					c.notifySubscription(ctx, sub, req.SubscriptionID, res.NotificationMessage)
 				}
 				debug.Printf("Republished notification %d for subscription %d", res.NotificationMessage.SequenceNumber, req.SubscriptionID)
 
@@ -366,6 +374,10 @@ func (c *Client) ForgetSubscription(ctx context.Context, id uint32) {
 
 func (c *Client) forgetSubscription_NeedsSubMuxLock(ctx context.Context, id uint32) {
 	delete(c.subs, id)
+	// The entry dies with the subscription: from here the filter drops the
+	// subscription's still-queued acknowledgements, which name a retransmission
+	// queue the server no longer has.
+	delete(c.availSeqs, id)
 	c.updatePublishTimeout_NeedsSubMuxLock()
 	stats.Subscription().Add("Count", -1)
 
@@ -408,21 +420,16 @@ func (c *Client) notifyAllSubscriptionsOfError(ctx context.Context, err error) {
 	}
 }
 
-func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, notif *ua.NotificationMessage) {
+// notifySubscription labels each notification with subID, the ID the
+// notifications were published for: a reconnect that recreates sub changes
+// sub's ID concurrently.
+func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, subID uint32, notif *ua.NotificationMessage) {
 	// todo(fs): response.Results contains the status codes of which messages were
 	// todo(fs): were successfully removed from the transmission queue on the server.
 	// todo(fs): The client sent the list of ids in the *previous* PublishRequest.
 	// todo(fs): If we want to handle them then we probably need to keep track
 	// todo(fs): of the message ids we have ack'ed.
 	// todo(fs): see discussion in https://github.com/gopcua/opcua/issues/337
-
-	// the id is read under subMux because recreateSubscription's
-	// recreate_create writes it while holding the lock, and the publish loop
-	// reaches this function after releasing it. The lock covers the read
-	// alone: sub.notify below sends on a channel the application reads.
-	c.subMux.RLock()
-	subID := sub.SubscriptionID
-	c.subMux.RUnlock()
 
 	if notif == nil {
 		sub.notify(ctx, &PublishNotificationData{
@@ -588,12 +595,7 @@ func (c *Client) publishPaceInterval() time.Duration {
 
 	pace := time.Duration(0)
 	for _, s := range c.subs {
-		// paramsMu, not subMux: subMux guards the map, and ModifySubscription
-		// writes the revised fields under the subscription's paramsMu, so
-		// the read takes that lock too.
-		s.paramsMu.Lock()
-		i := s.RevisedPublishingInterval
-		s.paramsMu.Unlock()
+		i := s.RevisedParameters().PublishingInterval
 		if i <= 0 {
 			i = publishPaceMinInterval
 		}
@@ -748,6 +750,12 @@ func (c *Client) publish(ctx context.Context) error {
 
 	default:
 		c.subMux.Lock()
+		// The list is prepared after the server processed the acknowledgements
+		// this response answers (Part 4, 5.14.5.2), so record it before
+		// handleAcks reads those acknowledgements' results: it describes the
+		// retransmission queue as it is now.
+		c.recordAvailSeqs_NeedsSubMuxLock(res.SubscriptionID, res.AvailableSequenceNumbers)
+
 		// handle pending acks for all subscriptions
 		c.handleAcks_NeedsSubMuxLock(res.Results)
 
@@ -771,7 +779,7 @@ func (c *Client) publish(ctx context.Context) error {
 			return nil
 		}
 
-		c.notifySubscription(ctx, sub, res.NotificationMessage)
+		c.notifySubscription(ctx, sub, res.SubscriptionID, res.NotificationMessage)
 		dlog.Printf("notif: %d", res.NotificationMessage.SequenceNumber)
 	}
 
@@ -809,6 +817,66 @@ func (c *Client) handleAcks_NeedsSubMuxLock(res []ua.StatusCode) {
 	}
 	c.pendingAcks = notAcked
 	dlog.Printf("notAcked=%v", notAcked)
+}
+
+// recordAvailSeqs_NeedsSubMuxLock stores seqs as the sequence numbers the
+// server most recently reported as available for retransmission for the
+// subscription, replacing any earlier report: the list describes the
+// retransmission queue as it is now, not cumulatively (Part 4, 5.14.5.2).
+// Subscriptions the client does not have are not recorded, so the map holds
+// no entry for a subscription that was never registered or was forgotten.
+func (c *Client) recordAvailSeqs_NeedsSubMuxLock(subID uint32, seqs []uint32) {
+	if _, ok := c.subs[subID]; !ok {
+		return
+	}
+	c.availSeqs[subID] = seqs
+}
+
+// recordTransferredSeqs stores the retransmission queue each transferred
+// subscription still has, as the TransferSubscriptions results reported it
+// (Part 4, 5.14.7.2). Called on the transfer's answer, it replaces the reports
+// recorded from Publish responses before the reconnect, which may no longer
+// hold: the queue can have changed while the connection was down.
+func (c *Client) recordTransferredSeqs(availableSeqs map[uint32][]uint32) {
+	c.subMux.Lock()
+	defer c.subMux.Unlock()
+	for id, seqs := range availableSeqs {
+		c.recordAvailSeqs_NeedsSubMuxLock(id, seqs)
+	}
+}
+
+// filterAcks_NeedsSubMuxLock drops the pending acknowledgements the server can
+// no longer accept, so that we do not provoke BadSequenceNumberUnknown.
+//
+// An acknowledgement is sent only while the latest report for its subscription
+// was non-empty. Part 4, 5.14.5.2: an empty availableSequenceNumbers means the
+// server keeps no retransmission queue and the client should not acknowledge;
+// Part 4, 5.14.1.1: while the list is non-empty the client is required to
+// acknowledge the notifications it receives. A report is missing only for a
+// subscription the client forgot — an acknowledgement is queued only in the
+// same step that records the report of the response that carried its
+// notification — so the missing entry retires the acknowledgements of a
+// subscription whose retransmission queue is gone, e.g. one the client
+// recreated on a reconnect.
+//
+// A sequence number missing from a non-empty report is not proof the server
+// dropped it: the spec calls the list diagnostic, and withholding the
+// acknowledgement would leave the notification in the server's queue. Such an
+// acknowledgement is sent, and the server's Bad_SequenceNumberUnknown answer
+// drops that one acknowledgement and costs nothing else.
+func (c *Client) filterAcks_NeedsSubMuxLock() []*ua.SubscriptionAcknowledgement {
+	dlog := debug.NewPrefixLogger("publish: ")
+
+	kept := make([]*ua.SubscriptionAcknowledgement, 0, len(c.pendingAcks))
+	for _, ack := range c.pendingAcks {
+		if len(c.availSeqs[ack.SubscriptionID]) == 0 {
+			dlog.Printf("server retains nothing for sub %d, skipping ack of notif %d",
+				ack.SubscriptionID, ack.SequenceNumber)
+			continue
+		}
+		kept = append(kept, ack)
+	}
+	return kept
 }
 
 func (c *Client) handleNotification_NeedsSubMuxLock(sub *Subscription, res *ua.PublishResponse) (alreadyDelivered bool) {
@@ -875,14 +943,19 @@ func (sub *Subscription) advanceSeq_NeedsSubMuxLock(seq uint32) {
 func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, ua.StatusCode, error) {
 	dlog := debug.NewPrefixLogger("publish: ")
 
-	c.subMux.RLock()
+	// Write lock: the filtered result is stored back into c.pendingAcks. It
+	// has to be stored back rather than only filtering the outgoing copy,
+	// because handleAcks_NeedsSubMuxLock pairs results with pending acks by
+	// index and clears the whole queue when the two lengths disagree.
+	c.subMux.Lock()
+	c.pendingAcks = c.filterAcks_NeedsSubMuxLock()
 	req := &ua.PublishRequest{
 		SubscriptionAcknowledgements: c.pendingAcks,
 	}
 	if req.SubscriptionAcknowledgements == nil {
 		req.SubscriptionAcknowledgements = []*ua.SubscriptionAcknowledgement{}
 	}
-	c.subMux.RUnlock()
+	c.subMux.Unlock()
 
 	dlog.Printf("PublishRequest: %s", debug.ToJSON(req))
 	var res *ua.PublishResponse

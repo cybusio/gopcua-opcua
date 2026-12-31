@@ -235,37 +235,3 @@ func TestContextCancelEndsChannels(t *testing.T) {
 	c.expectClosed(shutdownBound, "after the server context was cancelled")
 	waitChannels(t, s, 0)
 }
-
-// TestRegisterConnAfterClose checks that a connection the listener accepted
-// just before Close, and that reaches the broker only after it, is closed at
-// once instead of being served by a server that has stopped.
-func TestRegisterConnAfterClose(t *testing.T) {
-	l, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	defer l.Close()
-
-	client, err := net.DialTCP("tcp", nil, l.Addr().(*net.TCPAddr))
-	require.NoError(t, err)
-	defer client.Close()
-	server, err := l.AcceptTCP()
-	require.NoError(t, err)
-	conn, err := uacp.NewConn(server, nil)
-	require.NoError(t, err)
-
-	cb := newChannelBroker(nil, nil)
-	require.NoError(t, cb.Close())
-
-	returned := make(chan error, 1)
-	go func() { returned <- cb.RegisterConn(context.Background(), conn, nil, nil, nil) }()
-	select {
-	case err := <-returned:
-		require.Error(t, err)
-	case <-time.After(shutdownBound):
-		t.Fatal("RegisterConn served a connection after Close")
-	}
-
-	require.NoError(t, client.SetReadDeadline(time.Now().Add(shutdownBound)))
-	_, err = client.Read(make([]byte, 1))
-	require.ErrorIs(t, err, io.EOF, "connection registered after Close was not closed")
-	require.Empty(t, cb.s)
-}

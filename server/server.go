@@ -40,8 +40,7 @@ const defaultListenAddr = "opc.tcp://localhost:0"
 // We parse the nodeset once per process and share the resulting
 // pointer across all callers. Sharing is safe because Server.New /
 // ImportNodeSet treat the returned structure as read-only after this
-// point — see the lazy-mutation-free implementation in
-// nodeset2_import.go. Do not mutate fields of the returned value.
+// point. Do not mutate fields of the returned value.
 var predefinedNodeSet = sync.OnceValue(func() *schema.UANodeSet {
 	nodes := new(schema.UANodeSet)
 	// xml.Unmarshal on a pre-compiled, known-good blob; error is
@@ -110,7 +109,7 @@ type serverConfig struct {
 
 	// maxConnections is the cap on concurrent UACP connections registered
 	// with the channel broker. Zero means "no cap" (legacy gopcua behavior).
-	// Enforced by Server.acceptAndRegister before registering the
+	// Enforced by Server.handshakeAndRegister before registering the
 	// freshly-accepted net.Conn.
 	maxConnections int
 
@@ -120,6 +119,7 @@ type serverConfig struct {
 	// parse the path — the path only surfaces in EndpointURL strings
 	// returned by GetEndpoints / CreateSession.
 	resourcePath string
+
 	// trustedClientCerts holds the DER-encoded X.509 certificates that
 	// the server accepts as roots / pre-trusted leaves when validating
 	// X.509 UserIdentityToken instances at ActivateSession time. An
@@ -251,8 +251,7 @@ func New(opts ...Option) *Server {
 	//
 	// Parsed once per process and shared across all
 	// Server.New callers via sync.OnceValue. ImportNodeSet must not
-	// mutate the returned structure (the implementation in
-	// nodeset2_import.go was de-mutated to make this guarantee hold).
+	// mutate the returned structure.
 	nodes := predefinedNodeSet()
 
 	n0, ok := s.namespaces[0].(*NodeNameSpace)
@@ -419,10 +418,9 @@ const defaultHandshakeTimeout = 10 * time.Second
 
 // acceptAndRegister accepts connections until the listener is closed.
 //
-// Each handshake runs in its own goroutine. Run inline, one client that
-// connected and never sent Hello stopped every later client from connecting,
-// and one failed handshake (a client reset before its Hello arrived surfaces as
-// a *net.OpError) was taken for a closed socket and ended the loop for good.
+// Each handshake runs in its own goroutine, so a client that never sends
+// Hello cannot hold up other clients, and a failed handshake ends only its
+// own connection.
 func (s *Server) acceptAndRegister(ctx context.Context, l *uacp.Listener) {
 	var backoff time.Duration
 	for ctx.Err() == nil {
@@ -509,6 +507,23 @@ func (s *Server) handshakeAndRegister(ctx context.Context, l *uacp.Listener, c *
 	s.cb.RegisterConn(ctx, conn, s.cfg.certificate, s.cfg.privateKey, s.handleService)
 }
 
+// applicationDescription describes the server for its endpoints and for
+// FindServers.
+func (s *Server) applicationDescription() *ua.ApplicationDescription {
+	return &ua.ApplicationDescription{
+		ApplicationURI: s.cfg.applicationURI,
+		ProductURI:     "urn:github.com:gopcua:server",
+		ApplicationName: &ua.LocalizedText{
+			EncodingMask: ua.LocalizedTextText,
+			Text:         s.cfg.applicationName,
+		},
+		ApplicationType:     ua.ApplicationTypeServer,
+		GatewayServerURI:    "",
+		DiscoveryProfileURI: "",
+		DiscoveryURLs:       s.URLs(),
+	}
+}
+
 // initEndpoints builds the endpoint list from the server's configuration
 func (s *Server) initEndpoints() {
 	var endpoints []*ua.EndpointDescription
@@ -540,20 +555,9 @@ func (s *Server) initEndpoints() {
 			secLevel := uapolicy.SecurityLevel(sec.secPolicy, sec.secMode)
 
 			ep := &ua.EndpointDescription{
-				EndpointURL:   url, // todo: be able to listen on multiple adapters
-				SecurityLevel: secLevel,
-				Server: &ua.ApplicationDescription{
-					ApplicationURI: s.cfg.applicationURI,
-					ProductURI:     "urn:github.com:gopcua:server",
-					ApplicationName: &ua.LocalizedText{
-						EncodingMask: ua.LocalizedTextText,
-						Text:         s.cfg.applicationName,
-					},
-					ApplicationType:     ua.ApplicationTypeServer,
-					GatewayServerURI:    "",
-					DiscoveryProfileURI: "",
-					DiscoveryURLs:       s.URLs(),
-				},
+				EndpointURL:         url, // todo: be able to listen on multiple adapters
+				SecurityLevel:       secLevel,
+				Server:              s.applicationDescription(),
 				ServerCertificate:   s.cfg.certificate,
 				SecurityMode:        sec.secMode,
 				SecurityPolicyURI:   sec.secPolicy,

@@ -36,7 +36,7 @@
 // the silent connection on a timeout of its own also passes; the
 // clause's timeout is minutes long and is not this row's to score.
 //
-// The failing arm keys on an absence - the later client gets no
+// The known-bug arm keys on an absence - the later client gets no
 // answer - because a blocked handshake leaves nothing to key on; a fresh
 // client's GetEndpoints answered before the stimulus is what shows the
 // server was answering, and the row declines if it was not.
@@ -48,6 +48,10 @@
 // Hello is shut down by a 10 s pre-handshake timeout - so a later
 // client's Hello is answered in both of this pair's stimuli; it passes
 // this row.
+
+// gopcua passes it since https://github.com/gopcua/opcua/pull/928, which
+// runs each handshake in its own goroutine with a deadline; until then
+// the row logged its knownBug line.
 
 package server
 
@@ -91,9 +95,10 @@ func TestHelloAnsweredWhileAnotherClientStaysSilent(t *testing.T) {
 
 	answered := getEndpointsAnswered(h.endpoint, respond)
 
-	if answered {
+	switch {
+	case answered:
 		t.Log("a later client's Hello was answered while another client stayed silent")
-	} else {
+	default:
 		t.Errorf("a client that connected and never sent its Hello stopped the " +
 			"server answering a later client's Hello")
 	}

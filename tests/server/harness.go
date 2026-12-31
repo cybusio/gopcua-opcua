@@ -52,6 +52,12 @@ import (
 // assumption for either.
 const respond = 5 * time.Second
 
+// sessionTimeoutMs is the session lifetime the harness's raw
+// CreateSession asks for, in milliseconds: the server's own default
+// (server/session_service.go sessionTimeoutDefault), because a row's
+// session has to outlive the row and no longer.
+const sessionTimeoutMs = 60000
+
 const (
 	// tag is the key in the map namespace every row operates on.
 	tag = "Tag1"
@@ -95,6 +101,24 @@ type harness struct {
 // nil service. Nothing is subscribed at seed time, so that call cannot
 // wedge whatever the locking looks like.
 func startServerAndClient() (*harness, func(), string) {
+	return startServerAndClientWithClientOptions()
+}
+
+// startServerAndClientWithClientOptions brings up the same fixture as
+// startServerAndClient, with the client options opts added to the
+// security mode the fixture itself sets. A row needs options of its own
+// when its stimulus draws an answer the client's monitor treats as the
+// end of the channel: a service result in servicefault.ChannelLost's
+// register (internal/servicefault) - Bad_SessionClosed among them -
+// reaches the monitor as a channel error, and with auto-reconnect on,
+// the default, the monitor answers it by closing the connection and the
+// secure channel to recreate them (client.go, monitor), so whatever the
+// row still has in flight on that connection loses its answer to the
+// teardown. A row that passes AutoReconnect(false) keeps its connection:
+// the monitor marks the client Disconnected and returns without touching
+// it, and the dispatcher keeps delivering what the server still owes the
+// row.
+func startServerAndClientWithClientOptions(opts ...opcua.Option) (*harness, func(), string) {
 	port, why := freePort()
 	if why != "" {
 		return nil, func() {}, why
@@ -117,7 +141,8 @@ func startServerAndClient() (*harness, func(), string) {
 	ns.SetValue(tag, int32(0))
 
 	endpoint := fmt.Sprintf("opc.tcp://127.0.0.1:%d", port)
-	client, err := opcua.NewClient(endpoint, opcua.SecurityMode(ua.MessageSecurityModeNone))
+	clientOpts := append([]opcua.Option{opcua.SecurityMode(ua.MessageSecurityModeNone)}, opts...)
+	client, err := opcua.NewClient(endpoint, clientOpts...)
 	if err != nil {
 		teardown()
 		return nil, func() {}, fmt.Sprintf("new client: %v", err)
@@ -415,4 +440,218 @@ func browseRefs(c *opcua.Client, node, refType *ua.NodeID, includeSubtypes bool)
 		return nil, fmt.Sprintf("the browse result was %v, not Good", resp.Results[0].StatusCode)
 	}
 	return resp.Results[0].References, ""
+}
+
+// storedSubscription returns the server's own record for the subscription
+// with the given id, or nil when the server no longer holds it. The rows
+// whose behaviour is a subscription outliving its Session read the
+// server's exported registry rather than the wire, because a subscription
+// kept past its Session's close leaves no wire-visible trace at all: the
+// Session's token is dead, so no client can ask for it, and the row's
+// instrument is the server's own state together with a wall clock.
+func storedSubscription(srv *server.Server, id uint32) *server.Subscription {
+	srv.SubscriptionService.Mu.Lock()
+	defer srv.SubscriptionService.Mu.Unlock()
+	return srv.SubscriptionService.Subs[id]
+}
+
+// registeredSubscription reports whether the server still holds the
+// subscription with the given id: the presence-or-absence read the two
+// close rows score.
+func registeredSubscription(srv *server.Server, id uint32) bool {
+	return storedSubscription(srv, id) != nil
+}
+
+// createSubscriptionOverTheWire sends req as a raw CreateSubscriptionRequest
+// through c and returns the server's answer and "" - or nil and the reason
+// no usable answer arrived. Raw rather than the client's own Subscribe:
+// Subscribe also starts the client's publish loop (client_sub.go,
+// resumeSubscriptions), which queues Publish requests on the session, and a
+// row that counts a subscription's publishing cycles without a Publish
+// request must not have any queued. The row, not the fixture, owns the
+// request's contents and the teardown of what the server created.
+func createSubscriptionOverTheWire(ctx context.Context, c *opcua.Client, req *ua.CreateSubscriptionRequest) (*ua.CreateSubscriptionResponse, string) {
+	var res *ua.CreateSubscriptionResponse
+	err := c.Send(ctx, req, func(v ua.Response) error {
+		r, ok := v.(*ua.CreateSubscriptionResponse)
+		if !ok {
+			return fmt.Errorf("expected *ua.CreateSubscriptionResponse, got %T", v)
+		}
+		res = r
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Sprintf("the CreateSubscription was not answered: %v", err)
+	}
+	if res.ResponseHeader.ServiceResult != ua.StatusOK {
+		return nil, fmt.Sprintf("the CreateSubscription was answered with %v, not Good",
+			res.ResponseHeader.ServiceResult)
+	}
+	return res, ""
+}
+
+// closeSessionOverTheWire sends a raw CloseSessionRequest carrying the
+// given deleteSubscriptions flag through c and returns "" or the reason no
+// answer arrived. Raw rather than the client's own Close: the library's
+// Close always sends deleteSubscriptions=true (client.go, closeSession),
+// and the rows that call this exist to tell the two flags of OPC 10000-4
+// §5.7.4.2 apart. The row then calls DetachSession, so the teardown's
+// client.Close sends no second CloseSession.
+func closeSessionOverTheWire(ctx context.Context, c *opcua.Client, deleteSubscriptions bool) string {
+	req := &ua.CloseSessionRequest{DeleteSubscriptions: deleteSubscriptions}
+	err := c.Send(ctx, req, func(v ua.Response) error {
+		if _, ok := v.(*ua.CloseSessionResponse); !ok {
+			return fmt.Errorf("expected *ua.CloseSessionResponse, got %T", v)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Sprintf("the CloseSession was not answered: %v", err)
+	}
+	return ""
+}
+
+// excerpt trims a child's output to a size a failure line can carry,
+// keeping the head and the tail: a race report or a panic sits near the
+// head of a child's output and the child's own failure line prints last,
+// so trimming cannot hide either.
+func excerpt(out string) string {
+	const half = 1000
+	out = strings.TrimSpace(out)
+	if len(out) <= 2*half {
+		return out
+	}
+	return out[:half] + "..." + out[len(out)-half:]
+}
+
+// unknownToken is an AuthenticationToken the server never issued: the
+// numeric NodeId i=3735928559 (0xdeadbeef), the token the advisory's
+// reporters sent. Whichever way the server mints its session tokens,
+// no session will ever resolve it.
+var unknownToken = ua.NewNumericNodeID(0, 0xdeadbeef)
+
+// dialSessionless brings up a client that has opened the endpoint's
+// secure channel and created no session: the shape every session gate is
+// about, a client that holds a channel and nothing else. It returns the
+// client, a teardown for it, and "" - or, when a stage failed, the
+// reason the run never reached the point a row is about.
+func dialSessionless(endpoint string) (*opcua.Client, func(), string) {
+	c, err := opcua.NewClient(endpoint,
+		opcua.SecurityMode(ua.MessageSecurityModeNone),
+		opcua.AutoReconnect(false),
+	)
+	if err != nil {
+		return nil, func() {}, fmt.Sprintf("new client: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), respond)
+	defer cancel()
+	if err := c.Dial(ctx); err != nil {
+		_ = c.Close(context.Background())
+		return nil, func() {}, fmt.Sprintf("dial %s: %v", endpoint, err)
+	}
+	return c, func() { _ = c.Close(context.Background()) }, ""
+}
+
+// serviceAnswer sends req as one service request whose RequestHeader
+// AuthenticationToken is token, over c's secure channel, and returns the
+// ServiceResult of the answer and the answer's body - or 0, nil, and the
+// reason no answer the client could see arrived within respond. The
+// token is the half of a request no client method lets the caller pick:
+// Client.Send injects the token of the session the client holds
+// (client.go:1107). A ServiceFault reaches the client as both the
+// handler's response and SendRequest's error (uasc/secure_channel.go
+// handleResponse), so the answer's ServiceResult is read here whichever
+// side of Good it landed on, and the reason string carries the error an
+// unanswered request died with.
+func serviceAnswer(c *opcua.Client, req ua.Request, token *ua.NodeID) (ua.StatusCode, ua.Response, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), respond)
+	defer cancel()
+	var answered bool
+	var status ua.StatusCode
+	var body ua.Response
+	err := c.SecureChannel().SendRequest(ctx, req, token, func(r ua.Response) error {
+		answered = true
+		body = r
+		if hdr := r.Header(); hdr != nil {
+			status = hdr.ServiceResult
+		}
+		return nil
+	})
+	switch {
+	case answered:
+		return status, body, ""
+	case err != nil:
+		return 0, nil, fmt.Sprintf("no answer arrived within %v: %v", respond, err)
+	default:
+		return 0, nil, fmt.Sprintf("no answer arrived within %v and no error named the reason", respond)
+	}
+}
+
+// tagReadRequest returns a Read of the fixture's tag value: the request
+// every row that scores a session gate through the Attribute service
+// drives first, because the tag is the one node the fixture seeds.
+func tagReadRequest(ns uint16) *ua.ReadRequest {
+	return &ua.ReadRequest{
+		NodesToRead: []*ua.ReadValueID{{
+			NodeID:      ua.NewStringNodeID(ns, tag),
+			AttributeID: ua.AttributeIDValue,
+		}},
+	}
+}
+
+// createSession sends a CreateSession whose AuthenticationToken is the
+// null one a client without a session sends, and returns the response
+// that minted the session - or nil and the reason the server did not
+// answer a sessionless create with Good. The request mirrors the one
+// the client itself sends (client.go:903): the ClientDescription a
+// CreateSessionRequest cannot travel without - the codec writes a nil
+// one as no bytes at all, where the server decodes the struct in full,
+// so a request without it closes the connection - and a nonce and
+// session name, none of which the fixture's SecurityPolicy None channel
+// signs (uasc/secure_channel_crypto.go NewSessionSignature is a no-op
+// under None); the endpoint's URL is the one field the handler reads out
+// of it (server/session_service.go).
+func createSession(c *opcua.Client, endpoint string) (*ua.CreateSessionResponse, string) {
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Sprintf("mint the client nonce: %v", err)
+	}
+	req := &ua.CreateSessionRequest{
+		ClientDescription: &ua.ApplicationDescription{
+			ApplicationType: ua.ApplicationTypeClient,
+		},
+		EndpointURL:             endpoint,
+		SessionName:             fmt.Sprintf("session-gate-row-%d", time.Now().UnixNano()),
+		ClientNonce:             nonce,
+		RequestedSessionTimeout: float64(sessionTimeoutMs),
+	}
+	status, body, why := serviceAnswer(c, req, nil)
+	if why != "" {
+		return nil, why
+	}
+	if status != ua.StatusOK {
+		return nil, fmt.Sprintf("the CreateSession was answered with %v, not Good", status)
+	}
+	resp, ok := body.(*ua.CreateSessionResponse)
+	if !ok {
+		return nil, fmt.Sprintf("the CreateSession was answered with %T, not a CreateSessionResponse", body)
+	}
+	return resp, ""
+}
+
+// neverActivatedToken returns an AuthenticationToken the server issued
+// for a session no ActivateSession has ever named: the create went
+// through the real service on c's channel and nothing else was sent. The
+// rows that demand Bad_SessionNotActivated need a session that exists
+// and was never activated, which is a fact about the server's own
+// broker, not one a row can assert into being.
+func neverActivatedToken(c *opcua.Client, endpoint string) (*ua.NodeID, string) {
+	resp, why := createSession(c, endpoint)
+	if why != "" {
+		return nil, why
+	}
+	if resp.AuthenticationToken == nil {
+		return nil, "the CreateSessionResponse carried no AuthenticationToken"
+	}
+	return resp.AuthenticationToken, ""
 }

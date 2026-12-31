@@ -73,23 +73,19 @@ func (ct *createFaultTest) itemCount() int {
 
 // call invokes the handler registered for CreateMonitoredItems, so a panic
 // fails the test instead of being hidden by a dispatch recover.
-func (ct *createFaultTest) call(t *testing.T, req *ua.CreateMonitoredItemsRequest) ua.Response {
+func (ct *createFaultTest) call(t *testing.T, req *ua.CreateMonitoredItemsRequest) (ua.Response, error) {
 	t.Helper()
 	h, ok := ct.srv.handlers[ua.ServiceTypeID(req)]
 	if !ok {
 		t.Fatal("no handler registered for CreateMonitoredItems")
 	}
-	resp, err := h(nil, req, 0)
-	if err != nil {
-		t.Fatalf("CreateMonitoredItems returned error %v, want a response", err)
-	}
-	return resp
+	return h(nil, req, 0)
 }
 
 // TestCreateMonitoredItemsServiceFaults checks the service results of
 // CreateMonitoredItems when the request cannot be processed as a whole
-// (Part 4 §5.13.2.3 Table 64, §7.38.2 Table 178): a ServiceFault carrying the
-// requestHandle of the request (§7.34) and no MonitoredItem created. The
+// (Part 4 §5.13.2.3 Table 64, §7.38.2 Table 178): the status, which the
+// dispatcher answers as a ServiceFault, and no MonitoredItem created. The
 // checks apply in the order Session, Subscription, item list.
 func TestCreateMonitoredItemsServiceFaults(t *testing.T) {
 	unknownToken := ua.NewNumericNodeID(0, 4242)
@@ -174,25 +170,19 @@ func TestCreateMonitoredItemsServiceFaults(t *testing.T) {
 				TimestampsToReturn: ua.TimestampsToReturnBoth,
 				ItemsToCreate:      ct.items(tt.items),
 			}
-			wantHandle := uint32(0)
 			if tt.header {
 				req.RequestHeader = &ua.RequestHeader{
 					AuthenticationToken: tt.token(ct),
 					RequestHandle:       createFaultRequestHandle,
 				}
-				wantHandle = createFaultRequestHandle
 			}
 
-			resp := ct.call(t, req)
-			fault, ok := resp.(*ua.ServiceFault)
-			if !ok {
-				t.Fatalf("response is %T, want *ua.ServiceFault", resp)
+			resp, err := ct.call(t, req)
+			if resp != nil {
+				t.Errorf("response is %T, want none", resp)
 			}
-			if got := fault.ResponseHeader.ServiceResult; got != tt.want {
-				t.Errorf("ServiceResult = %v, want %v", got, tt.want)
-			}
-			if got := fault.ResponseHeader.RequestHandle; got != wantHandle {
-				t.Errorf("RequestHandle = %d, want %d", got, wantHandle)
+			if err != tt.want {
+				t.Errorf("status = %v, want %v", err, tt.want)
 			}
 			if got := ct.itemCount(); got != 0 {
 				t.Errorf("%d MonitoredItem entries after the fault, want none", got)
@@ -206,7 +196,7 @@ func TestCreateMonitoredItemsServiceFaults(t *testing.T) {
 // echoes the requestHandle.
 func TestCreateMonitoredItemsOwnSubscription(t *testing.T) {
 	ct := newCreateFaultTest(t)
-	resp := ct.call(t, &ua.CreateMonitoredItemsRequest{
+	resp, err := ct.call(t, &ua.CreateMonitoredItemsRequest{
 		RequestHeader: &ua.RequestHeader{
 			AuthenticationToken: ct.sess.AuthTokenID,
 			RequestHandle:       createFaultRequestHandle,
@@ -215,6 +205,9 @@ func TestCreateMonitoredItemsOwnSubscription(t *testing.T) {
 		TimestampsToReturn: ua.TimestampsToReturnBoth,
 		ItemsToCreate:      ct.items(2),
 	})
+	if err != nil {
+		t.Fatalf("CreateMonitoredItems: %v", err)
+	}
 	res, ok := resp.(*ua.CreateMonitoredItemsResponse)
 	if !ok {
 		t.Fatalf("response is %T, want *ua.CreateMonitoredItemsResponse", resp)

@@ -174,6 +174,20 @@ type Client struct {
 	// for all active subscriptions.
 	pendingAcks []*ua.SubscriptionAcknowledgement
 
+	// availSeqs holds, per subscription, the availableSequenceNumbers the
+	// server reported in its most recent PublishResponse (Part 4, 5.14.5.2)
+	// or TransferSubscriptions result (Part 4, 5.14.7.2). sendPublishRequest
+	// drops the pending acknowledgements of a subscription whose entry is
+	// empty or missing: an empty list means the server keeps no
+	// retransmission queue and asks for no acknowledgements, and a missing
+	// entry means the client forgot the subscription, so the server can no
+	// longer accept its acknowledgements — some servers, e.g. KEPServerEX V6,
+	// close the transport when asked to acknowledge a sequence number they no
+	// longer retain, which turns one stale acknowledgement into a reconnect.
+	// Entries are recorded only for subscriptions in subs and are deleted
+	// with them.
+	availSeqs map[uint32][]uint32
+
 	// publishPaused is the single source of truth for whether the subscription
 	// publish loop should be running. pauseSubscriptions/resumeSubscriptions
 	// only ever store true/false here.
@@ -231,6 +245,10 @@ type Client struct {
 
 	// monitorOnce ensures only one connection monitor is running
 	monitorOnce sync.Once
+
+	// loops counts the reconnect monitor and the publish loop, so Close
+	// can wait for both to end.
+	loops sync.WaitGroup
 }
 
 // NewClient creates a new Client.
@@ -255,6 +273,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		sechanErr:   make(chan error, 1),
 		subs:        make(map[uint32]*Subscription),
 		pendingAcks: make([]*ua.SubscriptionAcknowledgement, 0),
+		availSeqs:   make(map[uint32][]uint32),
 		wakech:      make(chan struct{}, 1),
 		stateCh:     cfg.stateCh,
 		stateFunc:   cfg.stateFunc,
@@ -320,8 +339,15 @@ func (c *Client) Connect(ctx context.Context) error {
 	mctx, mcancel := context.WithCancel(context.Background())
 	c.mcancel = mcancel
 	c.monitorOnce.Do(func() {
-		go c.monitor(mctx)
-		go c.monitorSubscriptions(mctx)
+		c.loops.Add(2)
+		go func() {
+			defer c.loops.Done()
+			c.monitor(mctx)
+		}()
+		go func() {
+			defer c.loops.Done()
+			c.monitorSubscriptions(mctx)
+		}()
 	})
 
 	// todo(fs): we might need to guard this with an option in case of a broken
@@ -421,6 +447,15 @@ func (c *Client) monitor(ctx context.Context) {
 				activeSubs      int                 // number of active subscriptions to resume/recreate
 			)
 
+			waitReconnectInterval := func() bool {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-time.After(c.cfg.sechan.ReconnectInterval):
+					return true
+				}
+			}
+
 			for action != none {
 
 				select {
@@ -510,6 +545,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -538,11 +576,17 @@ func (c *Client) monitor(ctx context.Context) {
 						if err != nil {
 							dlog.Printf("recreate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						if err := c.ActivateSession(ctx, s); err != nil {
 							dlog.Printf("reactivate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Print("session recreated")
@@ -552,6 +596,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -590,6 +637,11 @@ func (c *Client) monitor(ctx context.Context) {
 							// otherwise, try a republish for the subscriptions that were transferred
 							// and recreate the rest.
 							subsToRepublish, subsToRecreate, availableSeqs = splitTransferredSubscriptions(dlog, subIDs, res.Results)
+							// The reports recorded from Publish responses are stale
+							// by now: the queue may have changed while the connection
+							// was down, and the transfer results say what each
+							// transferred subscription still has.
+							c.recordTransferredSeqs(availableSeqs)
 						}
 
 						action = restoreSubscriptions
@@ -635,6 +687,21 @@ func (c *Client) monitor(ctx context.Context) {
 			// clear sechan errors from reconnection
 			for len(c.sechanErr) > 0 {
 				<-c.sechanErr
+			}
+
+			// The drain can also drop the io.EOF of the channel the
+			// reconnect just opened, for example when a send cut a message
+			// off and closed it. Report it again, so the client does not
+			// stay Connected on a closed channel.
+			if sc := c.SecureChannel(); sc != nil {
+				select {
+				case <-sc.Disconnected():
+					select {
+					case c.sechanErr <- io.EOF:
+					default:
+					}
+				default:
+				}
 			}
 
 			switch {
@@ -685,7 +752,19 @@ func (c *Client) Dial(ctx context.Context) error {
 	return nil
 }
 
-// Close closes the session and the secure channel.
+// Close closes the session and the secure channel, cancels the reconnect
+// monitor and the publish loop, and waits for both loops to end, bounded by
+// ctx. Waiting is what stops a StateChangedFunc call, or a state sent on the
+// state channel, from following Close out: a loop caught in either is still
+// inside the client until it ends.
+//
+// If ctx ends before the loops do, Close returns ctx.Err() and leaves them
+// running, and a callback or a state may still arrive afterwards.
+//
+// Close must not be called from inside StateChangedFunc: the callback runs
+// on the monitor goroutine, one of the loops Close waits for, so Close would
+// wait for its own caller and return only when ctx ends — with a ctx that
+// never ends, never.
 func (c *Client) Close(ctx context.Context) error {
 	stats.Client().Add("Close", 1)
 
@@ -718,6 +797,33 @@ func (c *Client) Close(ctx context.Context) error {
 		c.conn().Close()
 	}
 
+	// Wait for the reconnect monitor and the publish loop to end, bounded
+	// by ctx. Cancelled above, they end promptly: every step they block in
+	// honours their ctx, except the republish walk's pacing sleep, whose
+	// one second is the longest the wait can outlast the cancel by itself.
+	// Without the wait a loop caught mid-step ran on past Close and could
+	// still call back into the caller — StateChangedFunc, a state on the
+	// state channel — after the caller had torn its own side down.
+	done := make(chan struct{})
+	go func() {
+		c.loops.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		// The loops may have ended together with ctx; a Close whose loops
+		// ended reports that and not the ctx that expired beside them.
+		select {
+		case <-done:
+		default:
+			// The loops are still running and may still call back into the
+			// caller after Close has returned; say so rather than report a
+			// close that did not happen.
+			return ctx.Err()
+		}
+	}
+
 	return nil
 }
 
@@ -726,8 +832,14 @@ func (c *Client) State() ConnState {
 	return c.atomicState.Load().(ConnState)
 }
 
+// setState reports s only when it differs from the current state, since
+// StateChangedFunc and StateChangedCh receive state changes. Swap makes
+// the store and the comparison one step, so two goroutines setting the
+// same state report it once.
 func (c *Client) setState(ctx context.Context, s ConnState) {
-	c.atomicState.Store(s)
+	if old, ok := c.atomicState.Swap(s).(ConnState); ok && old == s {
+		return
+	}
 	if c.stateCh != nil {
 		select {
 		case <-ctx.Done():
@@ -883,6 +995,33 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 			return errors.Errorf("error verifying session signature: %w", err)
 		}
 
+		// OPC 10000-4 §5.5.1 item 2 and §5.7.2.2 Table 15: the ServerCertificate
+		// a CreateSession response carries shall be the same as the certificate
+		// that created the SecureChannel, wherever a UserTokenPolicy requires
+		// encryption — a deliberate hardening, not the spec's demand on every
+		// channel. A server that answers with another certificate never proved
+		// possession of the one the channel is bound to, and no password may
+		// be encrypted to its key (OPC 10000-4 §7.40.2.1), so refuse before
+		// the session is stored or used. Where no policy does, Table 15 lifts
+		// the requirement: "If the securityPolicyUri is None and none of the
+		// UserTokenPolicies requires encryption, the Client shall ignore the
+		// ApplicationInstanceCertificate." On a None channel whose selected
+		// token policy requires no encryption the certificate is therefore
+		// ignored: the signature check is inert on None, honest servers
+		// answer empty there — open62541 sends no certificate on such a
+		// channel — and refusing would add no security, for attackers add
+		// certificates, they do not remove them. Compare the leaf that
+		// signs, not the bytes of the field: a server may send its chain
+		// here where it sent its leaf on the channel, or the reverse.
+		if remoteCert := c.cfg.sechan.RemoteCertificate; len(remoteCert) > 0 &&
+			!table15IgnoresCertificate(c.cfg.sechan.SecurityPolicyURI, c.cfg.session.AuthPolicyURI) &&
+			!uasc.SameCertificate(res.ServerCertificate, remoteCert) {
+			return errors.Errorf(
+				"CreateSession response's ServerCertificate is not the certificate that secured the channel: %w",
+				ua.StatusBadSecurityChecksFailed,
+			)
+		}
+
 		// Ensure we have a valid identity token that the server will accept before trying to activate a session
 		if c.cfg.session.UserIdentityToken == nil {
 			opt := AuthAnonymous()
@@ -928,6 +1067,22 @@ func anonymousPolicyID(endpoints []*ua.EndpointDescription) string {
 	}
 
 	return defaultAnonymousPolicyID
+}
+
+// table15IgnoresCertificate reports whether OPC 10000-4 §5.7.2.2 Table 15
+// tells the client to ignore the CreateSession response's
+// ApplicationInstanceCertificate: the channel's securityPolicyUri is None
+// and the UserTokenPolicy the client selected requires no encryption —
+// "If the securityPolicyUri is None and none of the UserTokenPolicies
+// requires encryption, the Client shall ignore the
+// ApplicationInstanceCertificate." authPolicyURI is the selected token
+// policy's SecurityPolicyURI as the client carries it (SessionConfig's
+// AuthPolicyURI): None, or empty — the channel's own policy, which here is
+// None (OPC 10000-4 §7.41: "The security policy for the SecureChannel is
+// used if this value is null or empty").
+func table15IgnoresCertificate(sechanPolicyURI, authPolicyURI string) bool {
+	return sechanPolicyURI == ua.SecurityPolicyURINone &&
+		(authPolicyURI == "" || authPolicyURI == ua.SecurityPolicyURINone)
 }
 
 // ActivateSession activates the session and associates it with the client. If
@@ -1161,23 +1316,26 @@ func (c *Client) Read(ctx context.Context, req *ua.ReadRequest) (*ua.ReadRespons
 			return err
 		}
 
-		// If the client cannot decode an extension object then its
-		// value will be nil. However, since the EO was known to the
-		// server the StatusCode for that data value will be OK. We
-		// therefore check for extension objects with nil values and set
-		// the status code to StatusBadDataTypeIDUnknown.
-		for _, dv := range res.Results {
-			if dv.Value == nil {
-				continue
-			}
-			val := dv.Value.Value()
-			if eo, ok := val.(*ua.ExtensionObject); ok && eo.Value == nil {
-				dv.Status = ua.StatusBadDataTypeIDUnknown
-			}
-		}
+		updateReadResponseStatus(res)
 		return nil
 	})
 	return res, err
+}
+
+// updateReadResponseStatus sets StatusBadDataTypeIDUnknown on an extension
+// object that the client could not decode: the server sent it with its own
+// status, since it knows the type. When Decode kept the body, the server's
+// status stays, and the caller can decode Body() itself.
+func updateReadResponseStatus(res *ua.ReadResponse) {
+	for _, dv := range res.Results {
+		if dv.Value == nil {
+			continue
+		}
+		val := dv.Value.Value()
+		if eo, ok := val.(*ua.ExtensionObject); ok && eo.Value == nil && eo.Body() == nil {
+			dv.Status = ua.StatusBadDataTypeIDUnknown
+		}
+	}
 }
 
 // Write executes a synchronous write request.
