@@ -387,10 +387,11 @@ func TestDispatchSlowRequestDoesNotDelayOtherChannels(t *testing.T) {
 	_, endpoint := startDispServer(t, calls, nil)
 
 	a := dialDispChannel(t, endpoint)
+	aToken := openSession(t, a, endpoint, 2000, promptly)
 	release := calls.block(1)
-	a.send(callRequest(), 1, nil)
+	a.send(callRequest(), 1, aToken)
 	calls.waitEntered(t, 1)
-	a.send(callRequest(), 2, nil)
+	a.send(callRequest(), 2, aToken)
 
 	b := dialDispChannel(t, endpoint)
 	token := openSession(t, b, endpoint, 10, promptly)
@@ -409,9 +410,10 @@ func TestDispatchAnswersInRequestOrder(t *testing.T) {
 	_, endpoint := startDispServer(t, calls, nil)
 
 	a := dialDispChannel(t, endpoint)
+	aToken := openSession(t, a, endpoint, 2000, promptly)
 	release := calls.block(1)
 	for h := uint32(1); h <= n; h++ {
-		a.send(callRequest(), h, nil)
+		a.send(callRequest(), h, aToken)
 	}
 	calls.waitEntered(t, 1)
 	release()
@@ -442,16 +444,17 @@ func TestDispatchBoundedBacklog(t *testing.T) {
 	token := openSession(t, b, endpoint, 1000, promptly)
 
 	a := dialDispChannel(t, endpoint)
+	aToken := openSession(t, a, endpoint, 2000, promptly)
 	release := calls.block(1)
-	a.send(callRequest(), 1, nil)
+	a.send(callRequest(), 1, aToken)
 	calls.waitEntered(t, 1)
 
 	last := uint32(1 + maxQueuedRequests)
 	for h := uint32(2); h <= last; h++ {
-		a.send(callRequest(), h, nil)
+		a.send(callRequest(), h, aToken)
 	}
 	for h := last + 1; h <= last+extra; h++ {
-		a.send(callRequest(), h, nil)
+		a.send(callRequest(), h, aToken)
 		f, ok := a.next(promptly).(*ua.ServiceFault)
 		require.True(t, ok, "request %d beyond the backlog: want a ServiceFault", h)
 		require.Equal(t, h, f.ResponseHeader.RequestHandle)
@@ -519,11 +522,12 @@ func TestDispatchChannelEnd(t *testing.T) {
 			srv, endpoint := startDispServer(t, calls, nil)
 
 			a := dialDispChannel(t, endpoint)
+			aToken := openSession(t, a, endpoint, 2000, promptly)
 			release := calls.block(1)
-			a.send(callRequest(), 1, nil)
+			a.send(callRequest(), 1, aToken)
 			calls.waitEntered(t, 1)
-			a.send(callRequest(), 2, nil)
-			a.send(callRequest(), 3, nil)
+			a.send(callRequest(), 2, aToken)
+			a.send(callRequest(), 3, aToken)
 
 			tc.end(t, srv, a)
 			require.Eventually(t, func() bool { return dispChannelCount(srv) == 0 }, promptly, 10*time.Millisecond,
@@ -546,17 +550,18 @@ func TestDispatchChannelEnd(t *testing.T) {
 		_, endpoint := startDispServer(t, calls, nil)
 
 		a := dialDispChannel(t, endpoint)
+		aToken := openSession(t, a, endpoint, 2000, promptly)
 		release := calls.block(1)
-		a.send(callRequest(), 1, nil)
+		a.send(callRequest(), 1, aToken)
 		calls.waitEntered(t, 1)
-		a.send(callRequest(), 2, nil)
+		a.send(callRequest(), 2, aToken)
 
 		a.openSecureChannel(ua.SecurityTokenRequestTypeRenew, promptly)
 
 		release()
 		requireAnswer(t, a.next(5*time.Second), 1, ua.StatusOK)
 		requireAnswer(t, a.next(5*time.Second), 2, ua.StatusOK)
-		a.call(callRequest(), 3, nil, promptly)
+		a.call(callRequest(), 3, aToken, promptly)
 	})
 }
 
@@ -611,9 +616,9 @@ func TestDispatchConcurrentHandlers(t *testing.T) {
 
 func concurrentRounds(c *dispChannel, i, rounds int, token, node, mapNode *ua.NodeID) error {
 	handle := uint32(i*10000 + 100)
-	call := func(req ua.Request, authToken *ua.NodeID) error {
+	call := func(req ua.Request) error {
 		handle++
-		req.SetHeader(requestHeader(handle, authToken))
+		req.SetHeader(requestHeader(handle, token))
 		if err := c.write(uasc.MessageTypeMessage, req, ua.ServiceTypeID(req), handle); err != nil {
 			return err
 		}
@@ -652,16 +657,8 @@ func concurrentRounds(c *dispChannel, i, rounds int, token, node, mapNode *ua.No
 			IncludeSubtypes: true,
 			ResultMask:      uint32(ua.BrowseResultMaskAll),
 		}}}
-		for _, step := range []struct {
-			req   ua.Request
-			token *ua.NodeID
-		}{
-			{writes, nil},
-			{reads, nil},
-			{browse, nil},
-			{activateSessionRequest(), token},
-		} {
-			if err := call(step.req, step.token); err != nil {
+		for _, req := range []ua.Request{writes, reads, browse, activateSessionRequest()} {
+			if err := call(req); err != nil {
 				return fmt.Errorf("channel %d round %d: %w", i, r, err)
 			}
 		}

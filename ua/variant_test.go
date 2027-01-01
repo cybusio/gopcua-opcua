@@ -7,6 +7,7 @@ package ua
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -176,6 +177,30 @@ func TestVariant(t *testing.T) {
 				// value
 				0x03, 0x00, 0x00, 0x00,
 				0x01, 0x02, 0x03,
+			},
+		},
+		{
+			Name:   "ByteString array",
+			Struct: MustVariant([][]byte{{0x01, 0x02}, {0x03, 0x04}}),
+			Bytes: []byte{
+				0x8f,
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+				0x01, 0x02,
+				0x02, 0x00, 0x00, 0x00,
+				0x03, 0x04,
+			},
+		},
+		{
+			Name:   "ByteString array with different lengths",
+			Struct: MustVariant([][]byte{{0x01, 0x02}, {0x03}}),
+			Bytes: []byte{
+				0x8f,
+				0x02, 0x00, 0x00, 0x00,
+				0x02, 0x00, 0x00, 0x00,
+				0x01, 0x02,
+				0x01, 0x00, 0x00, 0x00,
+				0x03,
 			},
 		},
 		{
@@ -547,10 +572,7 @@ func TestVariant(t *testing.T) {
 
 // TestVariantByteStringArrayRoundTrip decodes the literal bytes of a
 // Variant holding an array of ByteStrings and requires Encode to return
-// the same bytes. The variants come off the wire because NewVariant
-// rejects an array whose ByteString elements differ in length (a nil
-// among non-empty elements is one such case), while the encoding carries
-// them, so a decoded value is the only route to the encoder for them.
+// the same bytes.
 func TestVariantByteStringArrayRoundTrip(t *testing.T) {
 	tests := []struct {
 		name string
@@ -678,6 +700,39 @@ func TestArray(t *testing.T) {
 		_, err := Decode(b, MustVariant([]uint32{0}))
 		require.ErrorIs(t, err, StatusBadEncodingLimitsExceeded)
 	})
+	t.Run("length exceeds remaining bytes", func(t *testing.T) {
+		b := []byte{
+			// variant encoding mask: a DateTime array, because 65535 of
+			// them take 1.5 MiB, more than the limit below
+			0x8d,
+			// array length
+			0xff, 0xff, 0x00, 0x00, // 65535, but no values follow
+		}
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := new(Variant).Decode(b)
+		runtime.ReadMemStats(&after)
+
+		require.Error(t, err)
+		// Decoding fails without the length check too, but only after
+		// allocating the whole array.
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20),
+			"bytes allocated for an array that is not in the message")
+	})
+	t.Run("length one more than remaining bytes", func(t *testing.T) {
+		b := []byte{
+			// variant encoding mask
+			0x87,
+			// array length
+			0x02, 0x00, 0x00, 0x00,
+			// one byte instead of two uint32 values
+			0x00,
+		}
+
+		_, err := new(Variant).Decode(b)
+		require.ErrorContains(t, err, "exceeds remaining")
+	})
 	t.Run("dimensions length negative", func(t *testing.T) {
 		b := []byte{
 			// variant encoding mask
@@ -789,6 +844,14 @@ func TestSet(t *testing.T) {
 				mask:        byte(VariantArrayValues | TypeIDByteString),
 				arrayLength: 2,
 				value:       [][]byte{{0xca, 0xfe}, {0xaf, 0xfe}},
+			},
+		},
+		{
+			v: [][]byte{{0xca, 0xfe}, {0xaf}},
+			va: &Variant{
+				mask:        byte(VariantArrayValues | TypeIDByteString),
+				arrayLength: 2,
+				value:       [][]byte{{0xca, 0xfe}, {0xaf}},
 			},
 		},
 		{
@@ -947,10 +1010,30 @@ func TestSliceDim(t *testing.T) {
 			dim: []int32{3, 0},
 			len: 0,
 		},
+		{
+			v:   [][]byte{{0, 1}, {9}},
+			et:  reflect.TypeOf([]byte{}),
+			dim: []int32{2},
+			len: 2,
+		},
+		{
+			v:   [][][]byte{{{1}, {2, 3}}, {{4, 5, 6}, {}}},
+			et:  reflect.TypeOf([]byte{}),
+			dim: []int32{2, 2},
+			len: 4,
+		},
 
 		// error flows
 		{
 			v:   [][]int{{1, 1}, {2, 2, 2}, {3}},
+			err: errUnbalancedSlice,
+		},
+		{
+			v:   []ByteArray{{1}, {2, 3}},
+			err: errUnbalancedSlice,
+		},
+		{
+			v:   [][][]byte{{{1}}, {{2}, {3}}},
 			err: errUnbalancedSlice,
 		},
 	}

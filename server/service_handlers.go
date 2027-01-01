@@ -6,9 +6,11 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"runtime/debug"
 	"time"
 
+	"github.com/gopcua/opcua/errors"
 	"github.com/gopcua/opcua/id"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
@@ -102,15 +104,6 @@ func (s *Server) RegisterHandler(typeID uint16, h Handler) {
 }
 
 func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqID uint32, req ua.Request) {
-	// A panic in a handler, or while its response is encoded, would stop the
-	// server. Answer that request with Bad_InternalError instead; the secure
-	// channel goes on with its next request.
-	defer func() {
-		if v := recover(); v != nil {
-			s.answerServicePanic(ctx, sc, reqID, req, v)
-		}
-	}()
-
 	if s.cfg.logger != nil {
 		s.cfg.logger.Debug("handleService: Got: %T\n", req)
 	}
@@ -126,23 +119,30 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 		err = ua.StatusBadSecurityModeInsufficient
 	default:
 		h, ok := s.handlers[typeID]
-		if ok {
-			resp, err = h(sc, req, reqID)
-		} else {
+		if !ok {
 			if typeID == 0 {
 				if s.cfg.logger != nil {
 					s.cfg.logger.Warn("unknown service %T. Did you call register?", req)
 				}
 			}
 			err = ua.StatusBadServiceUnsupported
+		} else if err = s.sessionGate(typeID, req); err == nil {
+			resp, err = s.callHandler(h, sc, req, reqID)
+			if err == nil {
+				s.markActivated(req, resp)
+			}
 		}
 	}
 
+	var handle uint32
+	if h := req.Header(); h != nil {
+		handle = h.RequestHandle
+	}
 	if err != nil {
 		if statusCode, ok := err.(ua.StatusCode); ok {
-			resp = &ua.ServiceFault{ResponseHeader: responseHeader(0, statusCode)}
+			resp = &ua.ServiceFault{ResponseHeader: responseHeader(handle, statusCode)}
 		} else {
-			resp = &ua.ServiceFault{ResponseHeader: responseHeader(0, ua.StatusBadUnexpectedError)}
+			resp = &ua.ServiceFault{ResponseHeader: responseHeader(handle, ua.StatusBadUnexpectedError)}
 		}
 	}
 
@@ -155,11 +155,33 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 	}
 
 	err = sc.SendResponseWithContext(ctx, reqID, resp)
+	if errors.Is(err, ua.StatusBadEncodingError) {
+		// Nothing was written: answer the request, or the client waits
+		// for its timeout.
+		if s.cfg.logger != nil {
+			s.cfg.logger.Error(fmt.Sprintf("encoding the response to %T failed: %v", req, err))
+		}
+		err = sc.SendResponseWithContext(ctx, reqID, &ua.ServiceFault{ResponseHeader: responseHeader(handle, ua.StatusBadEncodingError)})
+	}
 	if err != nil {
 		if s.cfg.logger != nil {
 			s.cfg.logger.Warn("Error sending response: %s\n", err)
 		}
 	}
+}
+
+// callHandler calls h and turns a panic in it into Bad_InternalError, so
+// that it fails only this request and not the server.
+func (s *Server) callHandler(h Handler, sc *uasc.SecureChannel, req ua.Request, reqID uint32) (resp ua.Response, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.cfg.logger != nil {
+				s.cfg.logger.Error(fmt.Sprintf("handling %T panicked: %v\n%s", req, r, debug.Stack()))
+			}
+			resp, err = nil, ua.StatusBadInternalError
+		}
+	}()
+	return h(sc, req, reqID)
 }
 
 // discoveryOnlyChannel reports whether sc is a None channel the server does
@@ -209,36 +231,69 @@ func isDiscoveryService(typeID uint16) bool {
 	return false
 }
 
-// answerServicePanic logs the panic v raised while handling req, with the
-// stack, and answers req with internalErrorFault.
-func (s *Server) answerServicePanic(ctx context.Context, sc *uasc.SecureChannel, reqID uint32, req ua.Request, v any) {
-	defer func() {
-		// Never let the recovery itself stop the dispatch loop.
-		if v := recover(); v != nil && s.cfg.logger != nil {
-			s.cfg.logger.Error("handleService: cannot answer %T after a panic: %v", req, v)
-		}
-	}()
-
-	if s.cfg.logger != nil {
-		s.cfg.logger.Error("handleService: panic while handling %T: %v\n%s", req, v, debug.Stack())
+// sessionGate faults a request that names no usable session, before its
+// handler runs. A token the server never issued answers
+// Bad_SessionIdInvalid. A session that was never activated answers
+// Bad_SessionNotActivated and is closed (OPC 10000-4 §5.7.3.1: a Service
+// request before ActivateSession shall cause the Server to close the
+// Session), so the token names no session on any request after that.
+func (s *Server) sessionGate(typeID uint16, req ua.Request) error {
+	if !isSessionGated(typeID) {
+		return nil
 	}
-	if err := sc.SendResponseWithContext(ctx, reqID, internalErrorFault(req)); err != nil && s.cfg.logger != nil {
-		s.cfg.logger.Warn("Error sending response: %s\n", err)
+
+	hdr := req.Header()
+	if hdr == nil {
+		return ua.StatusBadSessionIDInvalid
+	}
+
+	sess := s.sb.Session(hdr.AuthenticationToken)
+	if sess == nil {
+		return ua.StatusBadSessionIDInvalid
+	}
+	if !sess.activated.Load() {
+		_ = s.sb.Close(hdr.AuthenticationToken)
+		return ua.StatusBadSessionNotActivated
+	}
+	return nil
+}
+
+// markActivated opens sessionGate for the session that an ActivateSession
+// request names once resp says that it was activated. It goes by the answer
+// and not by the handler that gave it, because an application can answer
+// ActivateSession with a handler of its own (RegisterHandler), which has no
+// other way to say that the session is usable.
+func (s *Server) markActivated(req ua.Request, resp ua.Response) {
+	activate, ok := req.(*ua.ActivateSessionRequest)
+	if !ok || activate.RequestHeader == nil {
+		return
+	}
+	activated, ok := resp.(*ua.ActivateSessionResponse)
+	if !ok || activated == nil || activated.ResponseHeader == nil || activated.ResponseHeader.ServiceResult != ua.StatusOK {
+		return
+	}
+	if sess := s.sb.Session(activate.RequestHeader.AuthenticationToken); sess != nil {
+		sess.activated.Store(true)
 	}
 }
 
-// internalErrorFault is the ServiceFault for a request that failed with a
-// panic: Bad_InternalError, "an internal error occurred as a result of a
-// programming or configuration error" (Part 4 §7.38.2 Table 178), with the
-// requestHandle of the request (Part 4 §7.34).
-func internalErrorFault(req ua.Request) *ua.ServiceFault {
-	var handle uint32
-	if req != nil {
-		if hdr := req.Header(); hdr != nil {
-			handle = hdr.RequestHandle
-		}
+// isSessionGated reports whether the service runs only on a session that
+// ActivateSession activated. The discovery services ignore the request's
+// AuthenticationToken, and CreateSession, ActivateSession and CloseSession
+// run without an activated session.
+func isSessionGated(typeID uint16) bool {
+	switch typeID {
+	case id.FindServersRequest_Encoding_DefaultBinary,
+		id.FindServersOnNetworkRequest_Encoding_DefaultBinary,
+		id.GetEndpointsRequest_Encoding_DefaultBinary,
+		id.RegisterServerRequest_Encoding_DefaultBinary,
+		id.RegisterServer2Request_Encoding_DefaultBinary,
+		id.CreateSessionRequest_Encoding_DefaultBinary,
+		id.ActivateSessionRequest_Encoding_DefaultBinary,
+		id.CloseSessionRequest_Encoding_DefaultBinary:
+		return false
 	}
-	return &ua.ServiceFault{ResponseHeader: responseHeader(handle, ua.StatusBadInternalError)}
+	return true
 }
 
 func responseHeader(reqID uint32, statusCode ua.StatusCode) *ua.ResponseHeader {

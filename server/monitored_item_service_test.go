@@ -138,10 +138,8 @@ func TestSetMonitoringModeForeignSessionItem(t *testing.T) {
 		MonitoredItemIDs: []uint32{itemID},
 		MonitoringMode:   ua.MonitoringModeDisabled,
 	}, 0)
-	require.NoError(t, err)
-	fault, ok := respI.(*ua.ServiceFault)
-	require.True(t, ok, "expected *ua.ServiceFault, got %T", respI)
-	require.Equal(t, ua.StatusBadSubscriptionIDInvalid, fault.ResponseHeader.ServiceResult)
+	require.Nil(t, respI)
+	require.Equal(t, ua.StatusBadSubscriptionIDInvalid, err)
 
 	// the mode of an item the session does not own must not be changed
 	// (CreateMonitoredItems never initializes Mode, so compare against the
@@ -164,17 +162,15 @@ func TestDeleteMonitoredItemsForeignSessionItem(t *testing.T) {
 		SubscriptionID:   subID,
 		MonitoredItemIDs: []uint32{itemID},
 	}, 0)
-	require.NoError(t, err)
-	fault, ok := respI.(*ua.ServiceFault)
-	require.True(t, ok, "expected *ua.ServiceFault, got %T", respI)
-	require.Equal(t, ua.StatusBadSubscriptionIDInvalid, fault.ResponseHeader.ServiceResult)
+	require.Nil(t, respI)
+	require.Equal(t, ua.StatusBadSubscriptionIDInvalid, err)
 
 	// an item the session does not own must not be deleted
 	require.Never(t, func() bool {
 		_, ok := lookupItemOK(srv, itemID)
 		return !ok
 	}, 100*time.Millisecond, 5*time.Millisecond, "monitored item %d must not be deleted by a session that does not own it", itemID)
-	_, ok = lookupItemOK(srv, itemID)
+	_, ok := lookupItemOK(srv, itemID)
 	require.True(t, ok, "monitored item %d must still exist", itemID)
 }
 

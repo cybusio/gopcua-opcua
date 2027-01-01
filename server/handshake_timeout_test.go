@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"net"
 	"testing"
 	"time"
@@ -78,9 +77,4 @@ func TestServer_ClosesConnectionWithoutHelloAfterHandshakeTimeout(t *testing.T) 
 			require.GreaterOrEqual(t, time.Since(start), timeout)
 		})
 	}
-}
-
-func isTimeout(err error) bool {
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
 }

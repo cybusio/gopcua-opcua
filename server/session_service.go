@@ -230,15 +230,23 @@ func (s *SessionService) CloseSession(sc *uasc.SecureChannel, r ua.Request, reqI
 		return nil, err
 	}
 
+	// OPC 10000-4 §5.7.4.2 Table 19: with deleteSubscriptions set the
+	// server deletes every subscription the closing session owns, so the
+	// session must be looked up before the broker drops it. Without the
+	// flag the subscriptions stay, and they expire on their own lifetime.
+	sess := s.srv.Session(req.RequestHeader)
+
 	err = s.srv.sb.Close(req.RequestHeader.AuthenticationToken)
 	if err != nil {
 		return nil, ua.StatusBadSessionIDInvalid
 	}
 
-	// With deleteSubscriptions TRUE the subscriptions of the session are
-	// deleted before the response; with FALSE they are kept until their
-	// lifetime expires (Part 4 §5.7.4.2, Table 19).
-	if req.DeleteSubscriptions && s.srv.SubscriptionService != nil {
+	// OPC 10000-4 §5.7.4.1: the close answers every request the session
+	// still holds with Bad_SessionClosed - the Publishes queued while it
+	// lived would otherwise wait on subscriptions that no longer answer.
+	s.srv.SubscriptionService.answerOutstandingPublishes(sess)
+
+	if req.DeleteSubscriptions {
 		s.srv.SubscriptionService.DeleteSessionSubscriptions(req.RequestHeader.AuthenticationToken)
 	}
 

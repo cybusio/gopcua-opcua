@@ -36,7 +36,7 @@
 // rather than hoped for: SO_LINGER 0 on close is a reset the kernel
 // sends on the row's own socket.
 //
-// The failing arm keys on an absence - the later client gets no
+// The known-bug arm keys on an absence - the later client gets no
 // answer - because a returned accept loop leaves nothing to key on; a
 // fresh client's GetEndpoints answered before the stimulus is what shows
 // the server was answering, and the row declines if it was not.
@@ -48,6 +48,10 @@
 // Hello is shut down by a 10 s pre-handshake timeout - so a later
 // client's Hello is answered in both of this pair's stimuli; it passes
 // this row.
+
+// gopcua passes it since https://github.com/gopcua/opcua/pull/928, which
+// runs each handshake in its own goroutine; until then the row logged
+// its knownBug line.
 
 package server
 
@@ -89,9 +93,10 @@ func TestHelloAnsweredAfterAClientResetsBeforeItsOwn(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	answered := getEndpointsAnswered(h.endpoint, respond)
 
-	if answered {
+	switch {
+	case answered:
 		t.Log("a later client's Hello was answered after a client reset before its own")
-	} else {
+	default:
 		t.Errorf("a client that connected and reset before its Hello was sent stopped " +
 			"the server answering a later client's Hello")
 	}

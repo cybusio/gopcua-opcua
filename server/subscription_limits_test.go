@@ -36,39 +36,30 @@ func limitsTestServer(t *testing.T, opts ...Option) *Server {
 
 // limitsCreateSubscription calls CreateSubscription for sess and returns the
 // service result and, when it is Good, the new subscription id. A request
-// that is refused must be answered with a ServiceFault that carries the
-// request's RequestHandle (Part 4 §7.33, §7.34); a CreateSubscriptionResponse
-// with a bad ServiceResult is an error. It does not use t, so that it can
-// run on other goroutines.
+// that is refused must be answered with a status and no response; anything
+// else is an error. It does not use t, so that it can run on other goroutines.
 func limitsCreateSubscription(srv *Server, sess *session, lifetime uint32) (ua.StatusCode, uint32, error) {
-	const handle = 7
-	resp, err := srv.SubscriptionService.CreateSubscription(nil, &ua.CreateSubscriptionRequest{
-		RequestHeader:               &ua.RequestHeader{AuthenticationToken: sess.AuthTokenID, RequestHandle: handle},
+	respI, err := srv.SubscriptionService.CreateSubscription(nil, &ua.CreateSubscriptionRequest{
+		RequestHeader:               &ua.RequestHeader{AuthenticationToken: sess.AuthTokenID, RequestHandle: 7},
 		RequestedPublishingInterval: 10,
 		RequestedLifetimeCount:      lifetime,
 		RequestedMaxKeepAliveCount:  0,
 		PublishingEnabled:           true,
 	}, 0)
+	if status, ok := err.(ua.StatusCode); ok && status != ua.StatusOK && respI == nil {
+		return status, 0, nil
+	}
 	if err != nil {
 		return 0, 0, err
 	}
-	switch resp := resp.(type) {
-	case *ua.CreateSubscriptionResponse:
-		if status := resp.ResponseHeader.ServiceResult; status != ua.StatusOK {
-			return 0, 0, fmt.Errorf("refusal %s sent as CreateSubscriptionResponse, want ServiceFault", status)
-		}
-		return ua.StatusOK, resp.SubscriptionID, nil
-	case *ua.ServiceFault:
-		if resp.ResponseHeader.RequestHandle != handle {
-			return 0, 0, fmt.Errorf("ServiceFault carries RequestHandle %d, want %d", resp.ResponseHeader.RequestHandle, handle)
-		}
-		if resp.ResponseHeader.ServiceResult == ua.StatusOK {
-			return 0, 0, fmt.Errorf("ServiceFault with a Good ServiceResult")
-		}
-		return resp.ResponseHeader.ServiceResult, 0, nil
-	default:
-		return 0, 0, fmt.Errorf("unexpected response %T", resp)
+	resp, ok := respI.(*ua.CreateSubscriptionResponse)
+	if !ok {
+		return 0, 0, fmt.Errorf("unexpected response %T", respI)
 	}
+	if status := resp.ResponseHeader.ServiceResult; status != ua.StatusOK {
+		return 0, 0, fmt.Errorf("refusal %s sent as CreateSubscriptionResponse, want a status", status)
+	}
+	return ua.StatusOK, resp.SubscriptionID, nil
 }
 
 // longLifetime keeps a Subscription alive for the duration of a test.

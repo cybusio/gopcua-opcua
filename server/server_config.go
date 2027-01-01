@@ -288,7 +288,7 @@ func MaxSessions(n int) Option {
 // MaxConnections sets the cap on concurrent UACP secure-channel
 // connections registered with the channel broker. A non-positive value
 // disables the cap (legacy gopcua behavior). When the cap is reached,
-// Server.acceptAndRegister closes the freshly-accepted connection
+// Server.handshakeAndRegister closes the freshly-accepted connection
 // instead of handing it to the broker.
 func MaxConnections(n int) Option {
 	return func(s *serverConfig) {

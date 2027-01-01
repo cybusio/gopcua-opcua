@@ -337,8 +337,8 @@ func TestSetMonitoringModeResults(t *testing.T) {
 }
 
 // Part 4 §5.13.4.3 Table 70, §5.13.6.3 Table 76, §7.34: a request that cannot
-// be processed as a whole is answered with a ServiceFault that carries the
-// client's requestHandle, and no item changes.
+// be processed as a whole is refused with a status, which the dispatcher
+// answers as a ServiceFault, and no item changes.
 func TestMonitoredItemIDServiceFaults(t *testing.T) {
 	type call func(it *itemTest, hdr *ua.RequestHeader, subID uint32, ids []uint32) (ua.Response, error)
 	deleteCall := func(it *itemTest, hdr *ua.RequestHeader, subID uint32, ids []uint32) (ua.Response, error) {
@@ -445,17 +445,10 @@ func TestMonitoredItemIDServiceFaults(t *testing.T) {
 
 func checkServiceFault(t *testing.T, resp ua.Response, err error, want ua.StatusCode) {
 	t.Helper()
-	if err != nil {
-		t.Fatalf("got error %v, want a ServiceFault", err)
+	if resp != nil {
+		t.Fatalf("got %T, want no response", resp)
 	}
-	fault, ok := resp.(*ua.ServiceFault)
-	if !ok {
-		t.Fatalf("got %T, want *ua.ServiceFault", resp)
-	}
-	if fault.ResponseHeader.ServiceResult != want {
-		t.Fatalf("service result: got %v, want %v", fault.ResponseHeader.ServiceResult, want)
-	}
-	if fault.ResponseHeader.RequestHandle != itemTestRequestHandle {
-		t.Fatalf("request handle: got %d, want %d", fault.ResponseHeader.RequestHandle, itemTestRequestHandle)
+	if err != want {
+		t.Fatalf("status: got %v, want %v", err, want)
 	}
 }

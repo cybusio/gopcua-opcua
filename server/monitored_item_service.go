@@ -1,7 +1,9 @@
 package server
 
 import (
+	"fmt"
 	"math"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -136,6 +138,22 @@ func (s *MonitoredItemService) ChangeNotification(n *ua.NodeID) {
 
 }
 
+// attribute reads an attribute for a notification. CreateMonitoredItems
+// calls ChangeNotification on a goroutine of its own, outside the request,
+// so a panic in the namespace, such as in an application's value function,
+// is turned into Bad_InternalError here instead of ending the server.
+func (s *MonitoredItemService) attribute(ns NameSpace, n *ua.NodeID, attr ua.AttributeID) (dv *ua.DataValue) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.SubService.srv.cfg.logger != nil {
+				s.SubService.srv.cfg.logger.Error(fmt.Sprintf("reading %s for a notification panicked: %v\n%s", n, r, debug.Stack()))
+			}
+			dv = &ua.DataValue{EncodingMask: ua.DataValueStatusCode, Status: ua.StatusBadInternalError}
+		}
+	}()
+	return ns.Attribute(n, attr)
+}
+
 // queueNotificationLocked handles a change of the value monitored by item. It
 // samples at once, or defers the sample to the end of the item's current
 // sampling interval. The caller must hold s.Mu.
@@ -206,7 +224,7 @@ func (s *MonitoredItemService) sampleLocked(item *MonitoredItem, n *ua.NodeID) {
 		})
 		return
 	}
-	item.Sub.enqueue(item.ID, ns.Attribute(n, item.Req.ItemToMonitor.AttributeID))
+	item.Sub.enqueue(item.ID, s.attribute(ns, n, item.Req.ItemToMonitor.AttributeID))
 }
 
 func (s *MonitoredItemService) NextID() uint32 {
@@ -242,7 +260,7 @@ type MonitoredItem struct {
 
 // subscriptionForCreate returns the Subscription that a CreateMonitoredItems
 // request adds its items to. If the request cannot be processed as a whole,
-// it returns the service result for a ServiceFault instead (Part 4 §5.13.2.3
+// it returns the service result to answer it with instead (Part 4 §5.13.2.3
 // Table 64 and §7.38.2 Table 178), checked in this order:
 // Bad_SessionIdInvalid if the authenticationToken identifies no Session,
 // Bad_SubscriptionIdInvalid if subscriptionId identifies no Subscription or
@@ -266,17 +284,6 @@ func (s *MonitoredItemService) subscriptionForCreate(req *ua.CreateMonitoredItem
 		return nil, ua.StatusBadNothingToDo
 	}
 	return sub, ua.StatusOK
-}
-
-// createServiceFault answers a CreateMonitoredItems request that fails as a
-// whole. Part 4 §7.34: the ServiceFault carries the requestHandle the client
-// sent.
-func createServiceFault(hdr *ua.RequestHeader, status ua.StatusCode) ua.Response {
-	var handle uint32
-	if hdr != nil {
-		handle = hdr.RequestHandle
-	}
-	return &ua.ServiceFault{ResponseHeader: responseHeader(handle, status)}
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2
@@ -316,7 +323,7 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 	}
 	sub, status := s.subscriptionForCreate(req)
 	if status != ua.StatusOK {
-		return createServiceFault(req.RequestHeader, status), nil
+		return nil, status
 	}
 
 	maxQueueSize := s.SubService.srv.cfg.cap.MaxMonitoredItemsQueueSize
@@ -509,11 +516,11 @@ func (s *MonitoredItemService) SetMonitoringMode(sc *uasc.SecureChannel, r ua.Re
 	}
 	sub, status := s.subscriptionForItems(req.RequestHeader, req.SubscriptionID, len(req.MonitoredItemIDs))
 	if status != ua.StatusOK {
-		return itemServiceFault(req.RequestHeader, status), nil
+		return nil, status
 	}
 	// Table 70: the monitoring mode applies to every item of the request.
 	if req.MonitoringMode > ua.MonitoringModeReporting {
-		return itemServiceFault(req.RequestHeader, ua.StatusBadMonitoringModeInvalid), nil
+		return nil, ua.StatusBadMonitoringModeInvalid
 	}
 
 	s.Mu.Lock()
@@ -608,7 +615,7 @@ func (s *MonitoredItemService) DeleteMonitoredItems(sc *uasc.SecureChannel, r ua
 
 	sub, status := s.subscriptionForItems(req.RequestHeader, req.SubscriptionID, len(req.MonitoredItemIDs))
 	if status != ua.StatusOK {
-		return itemServiceFault(req.RequestHeader, status), nil
+		return nil, status
 	}
 
 	s.Mu.Lock()
@@ -645,7 +652,7 @@ func (s *MonitoredItemService) DeleteMonitoredItems(sc *uasc.SecureChannel, r ua
 // subscriptionForItems returns the Subscription that qualifies the
 // monitoredItemIds of a SetMonitoringMode or DeleteMonitoredItems request
 // (Part 4 §5.13.4.2, §5.13.6.2). If the request cannot be processed, it
-// returns the service result for the ServiceFault instead (Tables 70, 76 and
+// returns the service result to answer it with instead (Tables 70, 76 and
 // 178): Bad_SessionIdInvalid if the authenticationToken identifies no Session,
 // Bad_NothingToDo for an empty list, and Bad_SubscriptionIdInvalid if the
 // Subscription does not exist or belongs to another Session.
@@ -679,14 +686,4 @@ func (s *MonitoredItemService) itemOf(sub *Subscription, id uint32) (*MonitoredI
 		return nil, false
 	}
 	return item, true
-}
-
-// itemServiceFault answers a request that fails as a whole. Part 4 §7.34: the
-// requestHandle is the one the client sent.
-func itemServiceFault(hdr *ua.RequestHeader, status ua.StatusCode) ua.Response {
-	var handle uint32
-	if hdr != nil {
-		handle = hdr.RequestHandle
-	}
-	return &ua.ServiceFault{ResponseHeader: responseHeader(handle, status)}
 }

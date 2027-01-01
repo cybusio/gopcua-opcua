@@ -272,15 +272,9 @@ func TestCreateSubscriptionDoesNotReuseADeletedSubscriptionsID(t *testing.T) {
 var unknownSessionToken = ua.NewTwoByteNodeID(0)
 
 // requireBadSessionIDInvalid asserts that the handler answered with
-// Bad_SessionIdInvalid and nothing else: as a StatusCode error, or as a
-// ServiceFault that carries it.
+// Bad_SessionIdInvalid and nothing else.
 func requireBadSessionIDInvalid(t *testing.T, respI ua.Response, err error) {
 	t.Helper()
-	if fault, ok := respI.(*ua.ServiceFault); ok {
-		require.NoError(t, err)
-		require.Equal(t, ua.StatusBadSessionIDInvalid, fault.ResponseHeader.ServiceResult)
-		return
-	}
 	require.Nil(t, respI, "no response expected for a request without a session")
 	require.Error(t, err)
 	sc, ok := err.(ua.StatusCode)
